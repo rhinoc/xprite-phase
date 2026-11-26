@@ -1,0 +1,54 @@
+{
+  "name": "@xprite/phase",
+  "version": "0.1.0",
+  "description": "2.5D layered intrinsic geometry, discrete phase-field weathering, palette-preserving relighting, and surface-colliding particles for 2D pixel art.",
+  "license": "MIT",
+  "author": "rhinoc",
+  "packageManager": "pnpm@11.1.3",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rhinoc/xprite-phase.git"
+  },
+  "homepage": "https://github.com/rhinoc/xprite-phase#readme",
+  "keywords": [
+    "pixel-art",
+    "phase-field",
+    "normal-map",
+    "weathering",
+    "procedural-generation",
+    "2.5d",
+    "relighting",
+    "game-dev"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "shaders",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "prepublishOnly": "pnpm run build",
+    "bench": "node bench/run.mjs",
+    "demo": "python3 -m http.server 8735"
+  },
+  "dependencies": {
+    "@xprite/lighter": "file:../xprite-lighter"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "pngjs": "^7.0.0",
+    "typescript": "^6.0.3",
+    "vitest": "^5.0.2"
+  }
+}
