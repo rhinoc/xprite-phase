@@ -105,6 +105,7 @@ export function analyzePropCanopySurfaceIntrinsic(
     curvature,
     collisionLedge,
     silhouetteDistance: silDist,
+    labels,
   } = layer;
   const count = width * height;
 
@@ -149,7 +150,18 @@ export function analyzePropCanopySurfaceIntrinsic(
     smoothLum,
     compMeanLum,
     compStdLum,
+    clusterRag,
   } = topo;
+
+  // Group non-outline `@xprite/lighter` clusters by owning component for O(K) RAG queries
+  const compClusters: number[][] = Array.from({ length: nextCid }, () => []);
+  for (let c = 0; c < clusterRag.clusterCount; c++) {
+    if (clusterRag.clusterArea[c] === 0 || clusterRag.clusterIsOutline[c]) continue;
+    const ccid = clusterRag.clusterCompId[c];
+    if (ccid >= 0 && ccid < nextCid) compClusters[ccid].push(c);
+  }
+  const clusterInUpperRag = new Uint8Array(clusterRag.clusterCount);
+  const clusterSeamedLowerRag = new Uint8Array(clusterRag.clusterCount);
 
   // ---------------------------------------------------------------------------
   // 5. Geometric Primitive A: Wedge / Gable / Cone (Sloped Upper Silhouette)
@@ -184,15 +196,17 @@ export function analyzePropCanopySurfaceIntrinsic(
     const cSpanY = Math.max(1, cMaxY - cMinY + 1);
     const midX = (cMinX + cMaxX) * 0.5;
 
-    // Row-width profile for purely geometric tapering / serrated bough steps / narrow-stem detection
+    // Row-width & occupied-pixel profile for purely geometric tapering / serrated bough steps / hollow-arch / narrow-stem detection
     const rowMinX = new Int32Array(cSpanY).fill(width);
     const rowMaxX = new Int32Array(cSpanY).fill(-1);
+    const rowOccupiedW = new Int32Array(cSpanY);
     for (const idx of compPixels[cid]) {
       const px = idx % width;
       const py = (idx / width) | 0;
       const ry = py - cMinY;
       if (px < rowMinX[ry]) rowMinX[ry] = px;
       if (px > rowMaxX[ry]) rowMaxX[ry] = px;
+      rowOccupiedW[ry]++;
     }
 
     let maxRowW = 1;
@@ -205,10 +219,15 @@ export function analyzePropCanopySurfaceIntrinsic(
     const lowerBandEnd = Math.round(cSpanY * 0.94);
     let topBandMaxW = 1;
     let botBandMaxW = 1;
+    let botBandMaxOcc = 0;
     for (let ry = 0; ry < cSpanY; ry++) {
       const rw = rowMaxX[ry] >= rowMinX[ry] ? rowMaxX[ry] - rowMinX[ry] + 1 : 0;
+      const occ = rowOccupiedW[ry];
       if (ry < upperBandEnd && rw > topBandMaxW) topBandMaxW = rw;
-      if (ry >= lowerBandStart && ry <= lowerBandEnd && rw > botBandMaxW) botBandMaxW = rw;
+      if (ry >= lowerBandStart && ry <= lowerBandEnd) {
+        if (rw > botBandMaxW) botBandMaxW = rw;
+        if (occ > botBandMaxOcc) botBandMaxOcc = occ;
+      }
       // Record the FIRST row reaching full width (`rw > maxRowW`, not `>=`):
       // a peaked house reaches full width at its eave (~35-45%) and drops straight down,
       // whereas a widening cone/conifer or grounded dome keeps expanding into its lower tiers (>= 58%)!
@@ -249,7 +268,8 @@ export function analyzePropCanopySurfaceIntrinsic(
       }
     }
     // Grounded hemisphere / dome / mound / igloo / boulder:
-    // silhouette widens continuously down to a broad base with a rounded upper arch (`topTaper >= 0.34`),
+    // silhouette widens continuously down to a broad SOLID base (`botBandMaxOcc >= maxRowW * 0.65`,
+    // excluding hollow two-legged arches!) with a rounded upper arch (`topTaper >= 0.34`),
     // mutually exclusive with permeable conical foliage and explicitly skipping floating layers (`grounded === false`)!
     if (
       layer.role !== LayerRole.Canopy &&
@@ -260,7 +280,8 @@ export function analyzePropCanopySurfaceIntrinsic(
       widestRy >= cSpanY * 0.62 &&
       topTaper >= 0.34 &&
       topTaper < 0.75 &&
-      botBandMaxW >= maxRowW * 0.78
+      botBandMaxW >= maxRowW * 0.78 &&
+      botBandMaxOcc >= maxRowW * 0.65
     ) {
       compIsGroundedDome[cid] = 1;
     }
@@ -302,6 +323,70 @@ export function analyzePropCanopySurfaceIntrinsic(
       );
       if (contrast > 0.055) {
         hasDistinctLowerBody[cid] = 1;
+        // Propagate upper-facet membership over `@xprite/lighter`'s Cluster RAG starting from
+        // open-sky top clusters, stopping cleanly at wide horizontal outline eave seams!
+        const cList = compClusters[cid];
+        if (cList.length > 0) {
+          const cQueue: number[] = [];
+          for (const c of cList) {
+            const cRelY = (clusterRag.clusterMinY[c] - cMinY) / cSpanY;
+            const cdU = Math.sqrt(
+              0.24 * (clusterRag.clusterMeanL[c] - meanUL) ** 2 +
+                (clusterRag.clusterMeanA[c] - meanUA) ** 2 +
+                (clusterRag.clusterMeanB[c] - meanUB) ** 2,
+            );
+            const cdL = Math.sqrt(
+              0.24 * (clusterRag.clusterMeanL[c] - meanLL) ** 2 +
+                (clusterRag.clusterMeanA[c] - meanLA) ** 2 +
+                (clusterRag.clusterMeanB[c] - meanLB) ** 2,
+            );
+            if (clusterRag.clusterTopSkyFrac[c] >= 0.25 && cRelY <= 0.44 && cdU <= cdL + 0.01) {
+              clusterInUpperRag[c] = 1;
+              cQueue.push(c);
+            }
+          }
+          for (let qh = 0; qh < cQueue.length; qh++) {
+            const cur = cQueue[qh];
+            for (const edge of clusterRag.neighbors[cur]) {
+              const nb = edge.to;
+              if (clusterInUpperRag[nb] || clusterRag.clusterCompId[nb] !== cid) continue;
+              const nbSpanX = Math.max(1, clusterRag.clusterMaxX[nb] - clusterRag.clusterMinX[nb] + 1);
+              const isWideHorizSeam = edge.vertical && edge.seamed >= Math.max(3, nbSpanX * 0.45);
+              if (isWideHorizSeam) {
+                if (clusterRag.clusterMinY[nb] > clusterRag.clusterMinY[cur]) {
+                  clusterSeamedLowerRag[nb] = 1;
+                }
+                continue;
+              }
+              const nbRelY = (clusterRag.clusterMinY[nb] - cMinY) / cSpanY;
+              if (nbRelY > 0.66) continue;
+              const nbdU = Math.sqrt(
+                0.24 * (clusterRag.clusterMeanL[nb] - meanUL) ** 2 +
+                  (clusterRag.clusterMeanA[nb] - meanUA) ** 2 +
+                  (clusterRag.clusterMeanB[nb] - meanUB) ** 2,
+              );
+              const nbdL = Math.sqrt(
+                0.24 * (clusterRag.clusterMeanL[nb] - meanLL) ** 2 +
+                  (clusterRag.clusterMeanA[nb] - meanLA) ** 2 +
+                  (clusterRag.clusterMeanB[nb] - meanLB) ** 2,
+              );
+              const nbMatch = Math.max(0, Math.min(1, 0.5 + (nbdL - nbdU) / 0.045));
+              const stepOklab = Math.sqrt(
+                0.24 * (clusterRag.clusterMeanL[nb] - clusterRag.clusterMeanL[cur]) ** 2 +
+                  (clusterRag.clusterMeanA[nb] - clusterRag.clusterMeanA[cur]) ** 2 +
+                  (clusterRag.clusterMeanB[nb] - clusterRag.clusterMeanB[cur]) ** 2,
+              );
+              if (
+                nbMatch >= 0.48 ||
+                (edge.seamed === 0 && stepOklab < 0.055 && clusterRag.clusterMeanGeomNy[nb] >= 0.04)
+              ) {
+                clusterInUpperRag[nb] = 1;
+                cQueue.push(nb);
+              }
+            }
+          }
+        }
+
         const rowMatchCnt = new Int32Array(cSpanY);
         const rowTotCnt = new Int32Array(cSpanY);
         for (const idx of compPixels[cid]) {
@@ -311,7 +396,15 @@ export function analyzePropCanopySurfaceIntrinsic(
           const dL = Math.sqrt(
             0.24 * (pixL[idx] - meanLL) ** 2 + (pixA[idx] - meanLA) ** 2 + (pixB[idx] - meanLB) ** 2,
           );
-          const m = Math.max(0, Math.min(1, 0.5 + (dL - dU) / 0.045));
+          let m = Math.max(0, Math.min(1, 0.5 + (dL - dU) / 0.045));
+          const cId = labels[idx];
+          if (cId >= 0 && cId < clusterRag.clusterCount && !thinOutline[idx]) {
+            if (clusterInUpperRag[cId] === 1 && m >= 0.36) {
+              m = Math.max(m, 0.62);
+            } else if (clusterSeamedLowerRag[cId] === 1 && m < 0.72) {
+              m = Math.min(m, 0.32);
+            }
+          }
           upperFacetMatch[idx] = m;
           if (!thinOutline[idx]) {
             const ry = ((idx / width) | 0) - cMinY;
@@ -575,10 +668,40 @@ export function analyzePropCanopySurfaceIntrinsic(
     }
 
     const topFlatness = maxTopY - minTopY;
-    const openSkyFlatDeck =
+    let openSkyFlatDeck =
       topSkyCols >= rW * 0.70 &&
       botSeamOverSolidCols >= rW * 0.70 &&
       topFlatness <= Math.max(6, Math.round(rH * 0.45));
+
+    // Verify genuine 3D deck contrast or thin slab proportion via Cluster RAG so a flat 2D card
+    // split by an arbitrary horizontal divider line is not falsely promoted into a 3D top deck.
+    if (openSkyFlatDeck) {
+      const sampleX = Math.round((rawMinX[r] + rawMaxX[r]) * 0.5);
+      const sampleY = Math.round((rawMinY[r] + rawMaxY[r]) * 0.5);
+      const ownerCid =
+        compMap[rawMinY[r] * width + sampleX] >= 0
+          ? compMap[rawMinY[r] * width + sampleX]
+          : compMap[sampleY * width + sampleX];
+      const ownerSpanY = ownerCid >= 0 ? Math.max(1, compMaxY[ownerCid] - compMinY[ownerCid] + 1) : rH;
+      const rawMeanL = rawSumL[r] / Math.max(1, rawArea[r]);
+      let belowLumSum = 0;
+      let belowLumW = 0;
+      if (ownerCid >= 0) {
+        for (const c of compClusters[ownerCid]) {
+          if (clusterRag.clusterRawId[c] !== r) continue;
+          if (clusterRag.clusterBelowMeanLum[c] >= 0) {
+            const cw = Math.max(1, clusterRag.clusterMaxX[c] - clusterRag.clusterMinX[c] + 1);
+            belowLumSum += clusterRag.clusterBelowMeanLum[c] * cw;
+            belowLumW += cw;
+          }
+        }
+      }
+      const hasBrighterTopFace = belowLumW > 0 && rawMeanL >= belowLumSum / belowLumW + 0.035;
+      const isThinArchitecturalSlab = rH <= Math.max(10, Math.round(ownerSpanY * 0.30));
+      if (!hasBrighterTopFace && !isThinArchitecturalSlab) {
+        openSkyFlatDeck = false;
+      }
+    }
 
     let recessedUpperDeck = false;
     if (!openSkyFlatDeck && botSeamOverSolidCols >= rW * 0.55 && fillRatio >= 0.50 && rW >= 12 && rH >= 5) {
@@ -1083,7 +1206,18 @@ export function analyzePropCanopySurfaceIntrinsic(
       const avgLum = cnt > 0 ? lumSum / cnt : 0;
 
       let isEnclosedBrightInset = false;
-      if (stepsOut === 0 && outSeam < 4 && runW < rowSpanW * 0.45) {
+      // O(1) Region-Adjacency-Graph check: reject enclosed bright wall windows/plaques of any width!
+      if (stepsOut === 0) {
+        const midCluster = labels[midIdx];
+        if (
+          midCluster >= 0 &&
+          midCluster < clusterRag.clusterCount &&
+          clusterRag.clusterEnclosedInset[midCluster] === 1
+        ) {
+          isEnclosedBrightInset = true;
+        }
+      }
+      if (!isEnclosedBrightInset && stepsOut === 0 && outSeam < 4 && runW < rowSpanW * 0.45) {
         const leftProbeX = Math.max(0, start - 3);
         const rightProbeX = Math.min(width - 1, x + 2);
         const li = row + leftProbeX;
@@ -1120,7 +1254,44 @@ export function analyzePropCanopySurfaceIntrinsic(
   }
 
   // Validate 8-connected curved/diagonal architectural top-cap rims (`rawCapRimSeed`)
+  // + O(K) Cluster-RAG framed horizontal architectural cornices / door lintels / palisade collars!
   const validCapRimMask = new Uint8Array(count);
+  for (let c = 0; c < clusterRag.clusterCount; c++) {
+    if (clusterRag.clusterArea[c] < 4 || clusterRag.clusterIsOutline[c]) continue;
+    const cid = clusterRag.clusterCompId[c];
+    if (cid < 0 || compIsMultiTierVolume[cid] === 1) continue;
+    const cSpanY = Math.max(1, compMaxY[cid] - compMinY[cid] + 1);
+    const maxCapH = Math.max(3, Math.min(6, Math.round(cSpanY * 0.055)));
+    const spanX = clusterRag.clusterMaxX[c] - clusterRag.clusterMinX[c] + 1;
+    const spanY = clusterRag.clusterMaxY[c] - clusterRag.clusterMinY[c] + 1;
+    if (spanX < 4 || spanY > maxCapH + 1) continue;
+    const aboveL = clusterRag.clusterAboveMeanLum[c];
+    const belowL = clusterRag.clusterBelowMeanLum[c];
+    if (aboveL < 0 || belowL < 0) continue;
+    const lumScale = Math.max(0.50, Math.min(1.0, compMeanLum[cid] / 0.42));
+    const capLumFloor = Math.max(0.24, Math.min(0.45, compMeanLum[cid] + 0.04));
+    const cLum = clusterRag.clusterMeanLum[c];
+    if (
+      clusterRag.clusterAboveSeamFrac[c] >= 0.45 &&
+      clusterRag.clusterBelowSeamFrac[c] >= 0.35 &&
+      cLum >= capLumFloor &&
+      cLum >= aboveL + 0.14 * lumScale &&
+      cLum >= belowL + 0.08 * lumScale &&
+      belowL >= Math.max(0.12, 0.24 * lumScale) &&
+      clusterRag.clusterMeanGeomNy[c] >= -0.35
+    ) {
+      const cPixels = layer.clusters[c]?.pixels;
+      if (cPixels) {
+        for (let k = 0; k < cPixels.length; k++) {
+          const pi = cPixels[k];
+          if (foreground[pi] && !thinOutline[pi] && !isNarrowSupportStem[pi] && botRun[pi] >= 5) {
+            validCapRimMask[pi] = 1;
+            validTierSeed[pi] = 1;
+          }
+        }
+      }
+    }
+  }
   {
     const rimVis = new Uint8Array(count);
     const rimQ = new Int32Array(count);

@@ -4,8 +4,46 @@ const W_TRI = [1, 2, 3, 4, 5, 4, 3, 2, 1];
 const W_GAUSS5 = [1, 2, 3, 2, 1];
 
 /**
- * Low-level topological, photometric (Oklab), run-length, and differential-geometry
- * precomputation for a `Prop`, `Canopy`, or `WaterProp` layer.
+ * Region Adjacency Graph (RAG) built over `@xprite/lighter`'s native 4-connected pixel-art clusters
+ * (`layer.labels` / `layer.clusters`). Provides O(W * H) per-cluster photometry, continuous geometric
+ * normals, open-sky exposure, outline-seamed vertical adjacency, and enclosed-inset topology.
+ */
+export interface PropClusterRAG {
+  readonly clusterCount: number;
+  readonly clusterCompId: Int32Array;
+  readonly clusterRawId: Int32Array;
+  readonly clusterArea: Int32Array;
+  readonly clusterIsOutline: Uint8Array;
+  readonly clusterMinX: Uint16Array;
+  readonly clusterMaxX: Uint16Array;
+  readonly clusterMinY: Uint16Array;
+  readonly clusterMaxY: Uint16Array;
+  readonly clusterMeanL: Float32Array;
+  readonly clusterMeanA: Float32Array;
+  readonly clusterMeanB: Float32Array;
+  readonly clusterMeanLum: Float32Array;
+  readonly clusterMeanGeomNx: Float32Array;
+  readonly clusterMeanGeomNy: Float32Array;
+  /** Fraction of cluster's horizontal columns directly exposed to open sky (or via 1px outline). */
+  readonly clusterTopSkyFrac: Float32Array;
+  /** Fraction of cluster's horizontal columns bordered ABOVE by an outline seam under same-comp solid. */
+  readonly clusterAboveSeamFrac: Float32Array;
+  /** Fraction of cluster's horizontal columns bordered BELOW by an outline seam over same-comp solid. */
+  readonly clusterBelowSeamFrac: Float32Array;
+  /** Column-weighted mean luminance of same-component non-outline clusters directly above / below (`-1` if none). */
+  readonly clusterAboveMeanLum: Float32Array;
+  readonly clusterBelowMeanLum: Float32Array;
+  /** 1 if this non-outline interior cluster is enclosed left & right by darker flatter wall clusters (e.g. window/plaque). */
+  readonly clusterEnclosedInset: Uint8Array;
+  /** Undirected intra-component adjacency lists for non-outline clusters (each entry encodes neighbor id & seam flag). */
+  readonly neighbors: ReadonlyArray<
+    ReadonlyArray<{ readonly to: number; readonly shared: number; readonly seamed: number; readonly vertical: boolean }>
+  >;
+}
+
+/**
+ * Low-level topological, photometric (Oklab), run-length, differential-geometry,
+ * and `@xprite/lighter` cluster RAG precomputation for a `Prop`, `Canopy`, or `WaterProp` layer.
  */
 export interface PropTopologyIntrinsic {
   readonly pixL: Float32Array;
@@ -47,6 +85,7 @@ export interface PropTopologyIntrinsic {
   readonly smoothLum: Float32Array;
   readonly compMeanLum: Float32Array;
   readonly compStdLum: Float32Array;
+  readonly clusterRag: PropClusterRAG;
 }
 
 export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrinsic {
@@ -65,9 +104,13 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
     normalX,
     normalY,
     normalZ,
+    geomNormalX,
+    geomNormalY,
     curvature,
     ledgeRows,
     collisionLedge,
+    labels,
+    clusters,
   } = layer;
   const count = width * height;
   const celScore = new Float32Array(count);
@@ -727,6 +770,298 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // 5. `@xprite/lighter` Cluster Region Adjacency Graph (RAG)
+  //    Single O(W * H) pass computing per-cluster photometry, continuous geometric
+  //    normals, sky exposure, outline-seamed vertical/horizontal adjacency, and
+  //    enclosed bright inset topology directly from `layer.labels` / `layer.clusters`.
+  // ---------------------------------------------------------------------------
+  const clusterCount = clusters.length;
+  const clusterCompId = new Int32Array(clusterCount).fill(-1);
+  const clusterRawId = new Int32Array(clusterCount).fill(-1);
+  const clusterArea = new Int32Array(clusterCount);
+  const clusterIsOutline = new Uint8Array(clusterCount);
+  const clusterMinX = new Uint16Array(clusterCount).fill(width);
+  const clusterMaxX = new Uint16Array(clusterCount);
+  const clusterMinY = new Uint16Array(clusterCount).fill(height);
+  const clusterMaxY = new Uint16Array(clusterCount);
+  const clusterMeanL = new Float32Array(clusterCount);
+  const clusterMeanA = new Float32Array(clusterCount);
+  const clusterMeanB = new Float32Array(clusterCount);
+  const clusterMeanLum = new Float32Array(clusterCount);
+  const clusterMeanGeomNx = new Float32Array(clusterCount);
+  const clusterMeanGeomNy = new Float32Array(clusterCount);
+  const clusterTopSkyFrac = new Float32Array(clusterCount);
+  const clusterAboveSeamFrac = new Float32Array(clusterCount);
+  const clusterBelowSeamFrac = new Float32Array(clusterCount);
+  const clusterAboveMeanLum = new Float32Array(clusterCount).fill(-1);
+  const clusterBelowMeanLum = new Float32Array(clusterCount).fill(-1);
+  const clusterEnclosedInset = new Uint8Array(clusterCount);
+  const neighbors: Array<
+    Array<{ readonly to: number; readonly shared: number; readonly seamed: number; readonly vertical: boolean }>
+  > = Array.from({ length: clusterCount }, () => []);
+
+  if (clusterCount > 0) {
+    const cNonOutArea = new Int32Array(clusterCount);
+    const cSumL = new Float64Array(clusterCount);
+    const cSumA = new Float64Array(clusterCount);
+    const cSumB = new Float64Array(clusterCount);
+    const cSumLum = new Float64Array(clusterCount);
+    const cSumGnx = new Float64Array(clusterCount);
+    const cSumGny = new Float64Array(clusterCount);
+
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      for (let x = 0; x < width; x++) {
+        const i = row + x;
+        if (!foreground[i]) continue;
+        const c = labels[i];
+        if (c < 0 || c >= clusterCount) continue;
+        clusterArea[c]++;
+        if (x < clusterMinX[c]) clusterMinX[c] = x;
+        if (x > clusterMaxX[c]) clusterMaxX[c] = x;
+        if (y < clusterMinY[c]) clusterMinY[c] = y;
+        if (y > clusterMaxY[c]) clusterMaxY[c] = y;
+        cSumL[c] += pixL[i];
+        cSumA[c] += pixA[i];
+        cSumB[c] += pixB[i];
+        cSumLum[c] += luminance[i];
+        cSumGnx[c] += geomNormalX[i];
+        cSumGny[c] += geomNormalY[i];
+        if (!thinOutline[i]) {
+          cNonOutArea[c]++;
+          if (clusterCompId[c] < 0) clusterCompId[c] = compMap[i];
+          if (clusterRawId[c] < 0) clusterRawId[c] = rawComp[i];
+        } else if (clusterCompId[c] < 0) {
+          clusterCompId[c] = compMap[i];
+        }
+      }
+    }
+
+    for (let c = 0; c < clusterCount; c++) {
+      const area = Math.max(1, clusterArea[c]);
+      clusterMeanL[c] = cSumL[c] / area;
+      clusterMeanA[c] = cSumA[c] / area;
+      clusterMeanB[c] = cSumB[c] / area;
+      clusterMeanLum[c] = cSumLum[c] / area;
+      clusterMeanGeomNx[c] = cSumGnx[c] / area;
+      clusterMeanGeomNy[c] = cSumGny[c] / area;
+      if (cNonOutArea[c] * 4 < clusterArea[c]) {
+        clusterIsOutline[c] = 1;
+      }
+    }
+
+    const skyCols = new Int32Array(clusterCount);
+    const aboveSeamCols = new Int32Array(clusterCount);
+    const belowSeamCols = new Int32Array(clusterCount);
+    const aboveLumSum = new Float64Array(clusterCount);
+    const aboveLumWeight = new Int32Array(clusterCount);
+    const belowLumSum = new Float64Array(clusterCount);
+    const belowLumWeight = new Int32Array(clusterCount);
+    const hasDarkerLeft = new Uint8Array(clusterCount);
+    const hasDarkerRight = new Uint8Array(clusterCount);
+    const vertEdgeMap = new Map<number, { shared: number; seamed: number }>();
+    const horizEdgeMap = new Map<number, { shared: number; seamed: number }>();
+    const stride = clusterCount;
+
+    const addEdge = (
+      map: Map<number, { shared: number; seamed: number }>,
+      a: number,
+      b: number,
+      seamed: boolean,
+    ): void => {
+      const key = a * stride + b;
+      let rec = map.get(key);
+      if (!rec) {
+        rec = { shared: 0, seamed: 0 };
+        map.set(key, rec);
+      }
+      rec.shared++;
+      if (seamed) rec.seamed++;
+    };
+
+    // Vertical column transitions & sky/seam exposure per cluster
+    const lastSkyCol = new Int32Array(clusterCount).fill(-1);
+    const lastAboveSeamCol = new Int32Array(clusterCount).fill(-1);
+    const lastBelowSeamCol = new Int32Array(clusterCount).fill(-1);
+
+    for (let x = 0; x < width; x++) {
+      for (let y = 0; y < height; y++) {
+        const i = y * width + x;
+        if (!foreground[i] || thinOutline[i]) continue;
+        const c = labels[i];
+        if (c < 0 || c >= clusterCount || clusterIsOutline[c]) continue;
+        const cid = compMap[i];
+
+        // Check upward boundary of cluster `c` at `(x, y)`
+        const sameAbove = y > 0 && foreground[i - width] && !thinOutline[i - width] && labels[i - width] === c;
+        if (!sameAbove) {
+          const skyDirect = y === 0 || !foreground[i - width];
+          const skyViaOut =
+            y >= 2 && thinOutline[i - width] === 1 && !foreground[i - width * 2];
+          if ((skyDirect || skyViaOut) && !croppedTopCol[x] && !topBorderFullBleed) {
+            if (lastSkyCol[c] !== x) {
+              lastSkyCol[c] = x;
+              skyCols[c]++;
+            }
+          } else if (y > 0 && foreground[i - width]) {
+            let crossedOutline = false;
+            let uy = y - 1;
+            let steps = 0;
+            while (uy >= 0 && steps < 2 && foreground[uy * width + x] && thinOutline[uy * width + x]) {
+              crossedOutline = true;
+              uy--;
+              steps++;
+            }
+            if (uy >= 0) {
+              const ui = uy * width + x;
+              if (foreground[ui] && !thinOutline[ui] && compMap[ui] === cid) {
+                const uc = labels[ui];
+                if (uc >= 0 && uc < clusterCount && uc !== c && !clusterIsOutline[uc]) {
+                  if (crossedOutline && lastAboveSeamCol[c] !== x) {
+                    lastAboveSeamCol[c] = x;
+                    aboveSeamCols[c]++;
+                  }
+                  aboveLumSum[c] += clusterMeanLum[uc];
+                  aboveLumWeight[c]++;
+                }
+              }
+            }
+          }
+        }
+
+        // Check downward boundary of cluster `c` at `(x, y)`
+        const sameBelow =
+          y + 1 < height && foreground[i + width] && !thinOutline[i + width] && labels[i + width] === c;
+        if (!sameBelow && y + 1 < height && foreground[i + width]) {
+          let crossedOutline = false;
+          let dy = y + 1;
+          let steps = 0;
+          while (dy < height && steps < 2 && foreground[dy * width + x] && thinOutline[dy * width + x]) {
+            crossedOutline = true;
+            dy++;
+            steps++;
+          }
+          if (dy < height) {
+            const di = dy * width + x;
+            if (foreground[di] && !thinOutline[di] && compMap[di] === cid) {
+              const dc = labels[di];
+              if (dc >= 0 && dc < clusterCount && dc !== c && !clusterIsOutline[dc]) {
+                if (crossedOutline && lastBelowSeamCol[c] !== x) {
+                  lastBelowSeamCol[c] = x;
+                  belowSeamCols[c]++;
+                }
+                belowLumSum[c] += clusterMeanLum[dc];
+                belowLumWeight[c]++;
+                const lo = c < dc ? c : dc;
+                const hi = c < dc ? dc : c;
+                addEdge(vertEdgeMap, lo, hi, crossedOutline);
+              }
+            }
+          }
+        }
+
+        // Check rightward boundary of cluster `c` at `(x, y)` (symmetric left/right adjacency)
+        if (x + 1 < width && foreground[i + 1]) {
+          const sameRight = !thinOutline[i + 1] && labels[i + 1] === c;
+          if (!sameRight) {
+            let crossedOutline = false;
+            let rx = x + 1;
+            let steps = 0;
+            while (rx < width && steps < 2 && foreground[y * width + rx] && thinOutline[y * width + rx]) {
+              crossedOutline = true;
+              rx++;
+              steps++;
+            }
+            if (rx < width) {
+              const ri = y * width + rx;
+              if (foreground[ri] && !thinOutline[ri] && compMap[ri] === cid) {
+                const rc = labels[ri];
+                if (rc >= 0 && rc < clusterCount && rc !== c && !clusterIsOutline[rc]) {
+                  const lo = c < rc ? c : rc;
+                  const hi = c < rc ? rc : c;
+                  addEdge(horizEdgeMap, lo, hi, crossedOutline);
+                  // Symmetric darker-flanking wall check for enclosed inset detection
+                  if (
+                    clusterMeanLum[rc] < clusterMeanLum[c] - 0.10 &&
+                    Math.abs(clusterMeanGeomNy[rc]) < 0.22
+                  ) {
+                    hasDarkerRight[c] = 1;
+                  }
+                  if (
+                    clusterMeanLum[c] < clusterMeanLum[rc] - 0.10 &&
+                    Math.abs(clusterMeanGeomNy[c]) < 0.22
+                  ) {
+                    hasDarkerLeft[rc] = 1;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for (const [key, rec] of vertEdgeMap) {
+      const a = Math.floor(key / stride);
+      const b = key - a * stride;
+      neighbors[a].push({ to: b, shared: rec.shared, seamed: rec.seamed, vertical: true });
+      neighbors[b].push({ to: a, shared: rec.shared, seamed: rec.seamed, vertical: true });
+    }
+    for (const [key, rec] of horizEdgeMap) {
+      const a = Math.floor(key / stride);
+      const b = key - a * stride;
+      neighbors[a].push({ to: b, shared: rec.shared, seamed: rec.seamed, vertical: false });
+      neighbors[b].push({ to: a, shared: rec.shared, seamed: rec.seamed, vertical: false });
+    }
+
+    for (let c = 0; c < clusterCount; c++) {
+      if (clusterArea[c] === 0 || clusterIsOutline[c]) continue;
+      const spanX = Math.max(1, clusterMaxX[c] - clusterMinX[c] + 1);
+      clusterTopSkyFrac[c] = Math.min(1, skyCols[c] / spanX);
+      clusterAboveSeamFrac[c] = Math.min(1, aboveSeamCols[c] / spanX);
+      clusterBelowSeamFrac[c] = Math.min(1, belowSeamCols[c] / spanX);
+      if (aboveLumWeight[c] > 0) clusterAboveMeanLum[c] = aboveLumSum[c] / aboveLumWeight[c];
+      if (belowLumWeight[c] > 0) clusterBelowMeanLum[c] = belowLumSum[c] / belowLumWeight[c];
+      const cid = clusterCompId[c];
+      const compW = cid >= 0 ? Math.max(1, compMaxX[cid] - compMinX[cid] + 1) : width;
+      if (
+        clusterTopSkyFrac[c] === 0 &&
+        hasDarkerLeft[c] === 1 &&
+        hasDarkerRight[c] === 1 &&
+        spanX < compW * 0.45 &&
+        clusterAboveSeamFrac[c] < 0.65
+      ) {
+        clusterEnclosedInset[c] = 1;
+      }
+    }
+  }
+
+  const clusterRag: PropClusterRAG = {
+    clusterCount,
+    clusterCompId,
+    clusterRawId,
+    clusterArea,
+    clusterIsOutline,
+    clusterMinX,
+    clusterMaxX,
+    clusterMinY,
+    clusterMaxY,
+    clusterMeanL,
+    clusterMeanA,
+    clusterMeanB,
+    clusterMeanLum,
+    clusterMeanGeomNx,
+    clusterMeanGeomNy,
+    clusterTopSkyFrac,
+    clusterAboveSeamFrac,
+    clusterBelowSeamFrac,
+    clusterAboveMeanLum,
+    clusterBelowMeanLum,
+    clusterEnclosedInset,
+    neighbors,
+  };
+
   return {
     pixL,
     pixA,
@@ -767,5 +1102,6 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
     smoothLum,
     compMeanLum,
     compStdLum,
+    clusterRag,
   };
 }

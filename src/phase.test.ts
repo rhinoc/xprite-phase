@@ -31,6 +31,8 @@ import {
   type SceneLayerInput,
 } from "./index.js";
 import { normalizeNormalMapOptions } from "@xprite/lighter";
+import { analyzePropTopology } from "./phase/prop-topology.js";
+import { analyzePropCanopySurfaceIntrinsic } from "./phase/prop-surface.js";
 
 function createTestSprite(width: number, height: number): PixelBuffer {
   const data = new Uint8ClampedArray(width * height * 4);
@@ -1978,5 +1980,108 @@ describe("@xprite/phase causal counterfactuals, conservative entry points, and c
     }
     // False cliff penalty would push border rank > +90 above interior; broad snowbank swell alone stays < 35
     expect(Math.abs(soilBorderRank - soilInteriorRank) / (12 * 88)).toBeLessThan(35);
+  });
+
+  it("builds @xprite/lighter Cluster RAG for enclosed window rejection, framed lintels, hollow arches, and flat card guard", () => {
+    const w = 72;
+    const h = 72;
+    const fill = (
+      buf: Uint8ClampedArray,
+      x0: number,
+      y0: number,
+      x1: number,
+      y1: number,
+      r: number,
+      g: number,
+      b: number,
+    ) => {
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          if (x < 0 || x >= w || y < 0 || y >= h) continue;
+          const at = (y * w + x) * 4;
+          buf[at] = r;
+          buf[at + 1] = g;
+          buf[at + 2] = b;
+          buf[at + 3] = 255;
+        }
+      }
+    };
+
+    // 1. Outlined house wall with an enclosed bright window (x=30..41, y=38..46) — must NOT get false snow via RAG `clusterEnclosedInset`
+    const houseData = new Uint8ClampedArray(w * h * 4);
+    fill(houseData, 14, 10, 57, 62, 24, 26, 36); // dark outline border
+    fill(houseData, 15, 11, 56, 24, 185, 118, 76); // upper roof deck
+    fill(houseData, 15, 25, 56, 25, 24, 26, 36); // horizontal eave outline seam
+    fill(houseData, 15, 26, 56, 61, 68, 76, 94); // dark vertical wall
+    fill(houseData, 30, 38, 41, 46, 224, 214, 168); // bright enclosed window inside wall
+    const houseGbuf = reconstructLayerGBuffer25D({
+      id: "house",
+      role: LayerRole.Prop,
+      pixels: { width: w, height: h, data: houseData },
+    });
+    const houseTopo = analyzePropTopology(houseGbuf);
+    expect(houseTopo.clusterRag.clusterCount).toBeGreaterThan(2);
+    const winCluster = houseGbuf.labels[42 * w + 35];
+    expect(winCluster).toBeGreaterThanOrEqual(0);
+    expect(houseTopo.clusterRag.clusterEnclosedInset[winCluster]).toBe(1);
+    const roofCluster = houseGbuf.labels[16 * w + 35];
+    expect(houseTopo.clusterRag.clusterTopSkyFrac[roofCluster]).toBeGreaterThan(0.7);
+    expect(houseTopo.clusterRag.clusterBelowSeamFrac[roofCluster]).toBeGreaterThan(0.7);
+
+    const houseBake = bakeScenePhase(
+      [{ id: "house", role: LayerRole.Prop, pixels: { width: w, height: h, data: houseData } }],
+      { preset: PhasePresetId.WinterSnow },
+    );
+    let winSnow = 0;
+    for (let y = 38; y <= 46; y++) {
+      for (let x = 30; x <= 41; x++) {
+        if (houseBake.bakes[0].stageMap[y * w + x] > 0) winSnow++;
+      }
+    }
+    expect(winSnow).toBe(0);
+
+    // 2. Hollow two-legged stone arch must NOT be misclassified as a solid `compIsGroundedDome`
+    const archData = new Uint8ClampedArray(w * h * 4);
+    for (let y = 14; y <= 62; y++) {
+      const t = (y - 14) / 48;
+      const halfW = Math.round(10 + 16 * Math.sin(Math.min(1, t * 1.4) * Math.PI * 0.5));
+      for (let x = 36 - halfW; x <= 36 + halfW; x++) {
+        if (y >= 34 && Math.abs(x - 36) <= 13) continue; // hollow arch opening between legs!
+        const at = (y * w + x) * 4;
+        archData[at] = 132;
+        archData[at + 1] = 136;
+        archData[at + 2] = 148;
+        archData[at + 3] = 255;
+      }
+    }
+    const archGbuf = reconstructLayerGBuffer25D({
+      id: "arch",
+      role: LayerRole.Prop,
+      pixels: { width: w, height: h, data: archData },
+    });
+    const archSurf = analyzePropCanopySurfaceIntrinsic(archGbuf);
+    const archCid = archSurf.compMap[20 * w + 36];
+    expect(archCid).toBeGreaterThanOrEqual(0);
+    expect(archSurf.compIsGroundedDome[archCid]).toBe(0);
+
+    // 3. Flat 2D outlined card with an arbitrary dark mid-divider line and equal panel luminance must NOT become a 3D deck
+    const cardData = new Uint8ClampedArray(w * h * 4);
+    fill(cardData, 14, 10, 57, 62, 24, 26, 36);
+    fill(cardData, 15, 11, 56, 35, 128, 134, 144); // tall upper panel (rH=25 > 30% of 53)
+    fill(cardData, 15, 36, 56, 36, 24, 26, 36); // mid divider line
+    fill(cardData, 15, 37, 56, 61, 128, 134, 144); // identical-luminance lower panel
+    const cardGbuf = reconstructLayerGBuffer25D({
+      id: "card",
+      role: LayerRole.Prop,
+      pixels: { width: w, height: h, data: cardData },
+    });
+    const cardSurf = analyzePropCanopySurfaceIntrinsic(cardGbuf);
+    let deckFlagged = 0;
+    for (let y = 11; y <= 35; y++) {
+      for (let x = 15; x <= 56; x++) {
+        if (cardSurf.hasLowerFacadeSeam[y * w + x]) deckFlagged++;
+      }
+    }
+    expect(deckFlagged).toBe(0);
   });
 });
