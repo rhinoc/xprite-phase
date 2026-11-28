@@ -13,11 +13,9 @@ import {
 } from "../coupling/cross-layer.js";
 import {
   bakeTopBlanketOrAeolianDeposition,
-  computeSameCompOcclusion,
+  computeIncidentVisibilityField,
   macroWave,
-  traceIncidentRay,
   writeDirectArrival,
-  type IncidentRaySample,
 } from "./prop-deposition.js";
 import {
   analyzePropCanopySurfaceIntrinsic,
@@ -71,9 +69,6 @@ export function bakePropOrCanopyLayer(
     ledgeRows,
   } = layer;
   const {
-    pixL,
-    pixA,
-    pixB,
     compMap,
     compMinY,
     compMaxY,
@@ -84,8 +79,6 @@ export function bakePropOrCanopyLayer(
     botRun,
     smoothSpanY,
     compLedgeRows,
-    topBorderFullBleed,
-    croppedTopCol,
   } = intrinsic;
   const phaseMask = layer.phaseMask;
 
@@ -209,13 +202,9 @@ export function bakePropOrCanopyLayer(
     }
   } else if (propMode === PropPhaseMode.FresnelWetSheen) {
     // Mode B: Wet Porous Surfaces & Fresnel Specular Glints (Jensen et al. 1999)
-    const ray: IncidentRaySample = { visibility: 1, depthToAir: 0, hitCameraTop: false, barriers: 0 };
-    const rawRx = resolveIncidentSnowSlope(windAngleDeg, effWindStrength);
-    const rawRy = -1.0;
-    const rLen = Math.hypot(rawRx, rawRy) || 1;
-    const rx = rawRx / rLen;
-    const ry = rawRy / rLen;
-    const maxRay = Math.min(56, Math.max(24, Math.round(height * 0.30)));
+    // Uses unified O(W * H) Bresenham incident visibility field (zero per-pixel raymarching!)
+    const slopeX = resolveIncidentSnowSlope(windAngleDeg, effWindStrength);
+    const inc = computeIncidentVisibilityField(layer, intrinsic, incidentOcclusion, slopeX, true);
 
     for (let y = 0; y < height; y++) {
       const row = y * width;
@@ -225,32 +214,10 @@ export function bakePropOrCanopyLayer(
         if (phaseMask && !phaseMask[i]) continue;
         const cid = compMap[i];
         if (thinOutline[i] && (cid < 0 || compHasInterior[cid])) continue;
-        traceIncidentRay(
-          x,
-          y,
-          i,
-          rx,
-          ry,
-          maxRay,
-          width,
-          height,
-          foreground,
-          compMap,
-          thinOutline,
-          normalY,
-          pixL,
-          pixA,
-          pixB,
-          topRun,
-          topBorderFullBleed,
-          croppedTopCol,
-          incidentOcclusion,
-          ray,
-        );
         const distFromBase = Math.max(0, botRun[i] - 1);
         const isWetSpecularRim =
-          ray.visibility > 0.30 &&
-          !ray.hitCameraTop &&
+          inc.visibility[i] > 0.30 &&
+          !inc.hitCameraTop[i] &&
           (topRun[i] <= 2 || (compLedgeRows[i] <= 1.2 && normalY[i] >= 0.16)) &&
           normalY[i] >= 0.10;
         const isRisingDamp =
@@ -268,22 +235,14 @@ export function bakePropOrCanopyLayer(
     }
   } else if (propMode === PropPhaseMode.FoliarSenescence) {
     // Mode C: FoliarSenescence (AutumnGolden / SpringSakura)
-    const rawInX = resolveIncidentSnowSlope(windAngleDeg, effWindStrength);
-    const rawInY = 1.0;
-    const inLen = Math.hypot(rawInX, rawInY) || 1;
-    const dirInX = rawInX / inLen;
-    const dirInY = rawInY / inLen;
-    const rx = dirInX;
-    const ry = -dirInY;
-    const maxRay = Math.min(80, Math.max(28, Math.round(height * 0.38)));
-    const { selfOcc } = computeSameCompOcclusion(
-      width,
-      height,
-      foreground,
-      compMap,
-      dirInX / Math.max(0.2, dirInY),
-    );
-    const ray: IncidentRaySample = { visibility: 1, depthToAir: 0, hitCameraTop: false, barriers: 0 };
+    const slopeX = resolveIncidentSnowSlope(windAngleDeg, effWindStrength);
+    const inLen = Math.hypot(slopeX, 1.0) || 1;
+    const dirInX = slopeX / inLen;
+    const dirInY = 1.0 / inLen;
+    const inc =
+      layer.role === LayerRole.Canopy
+        ? null
+        : computeIncidentVisibilityField(layer, intrinsic, incidentOcclusion, slopeX, true);
 
     for (let y = 0; y < height; y++) {
       const row = y * width;
@@ -311,31 +270,8 @@ export function bakePropOrCanopyLayer(
             0.06 * driftJ;
           writeDirectArrival(i, tau, stageMap, continuousRank);
         } else {
-          traceIncidentRay(
-            x,
-            y,
-            i,
-            rx,
-            ry,
-            maxRay,
-            width,
-            height,
-            foreground,
-            compMap,
-            thinOutline,
-            normalY,
-            pixL,
-            pixA,
-            pixB,
-            topRun,
-            topBorderFullBleed,
-            croppedTopCol,
-            incidentOcclusion,
-            ray,
-          );
-          if (selfOcc[i]) ray.visibility = 0;
           const upAlign = normalX[i] * dirInX + normalY[i] * dirInY;
-          if (ray.visibility > 0.35 && !ray.hitCameraTop && ray.barriers === 0 && upAlign >= 0.12) {
+          if (inc!.visibility[i] > 0.35 && !inc!.hitCameraTop[i] && inc!.barriers[i] === 0 && upAlign >= 0.12) {
             const cellY = (y / 2) | 0;
             const cellX = ((x + (cellY & 1) * 2) / 3) | 0;
             const cellH = hashU(cellX, cellY, 401 + salt);
@@ -350,22 +286,11 @@ export function bakePropOrCanopyLayer(
     }
   } else if (propMode === PropPhaseMode.EpiphyticMoss) {
     // Mode D: EpiphyticMoss (cavity + damp upper/tiered colonization)
-    const rawInX = resolveIncidentSnowSlope(windAngleDeg, effWindStrength);
-    const rawInY = 1.0;
-    const inLen = Math.hypot(rawInX, rawInY) || 1;
-    const dirInX = rawInX / inLen;
-    const dirInY = rawInY / inLen;
-    const rx = dirInX;
-    const ry = -dirInY;
-    const maxRay = Math.min(80, Math.max(28, Math.round(height * 0.38)));
-    const { selfOcc } = computeSameCompOcclusion(
-      width,
-      height,
-      foreground,
-      compMap,
-      dirInX / Math.max(0.2, dirInY),
-    );
-    const ray: IncidentRaySample = { visibility: 1, depthToAir: 0, hitCameraTop: false, barriers: 0 };
+    const slopeX = resolveIncidentSnowSlope(windAngleDeg, effWindStrength);
+    const inLen = Math.hypot(slopeX, 1.0) || 1;
+    const dirInX = slopeX / inLen;
+    const dirInY = 1.0 / inLen;
+    const inc = computeIncidentVisibilityField(layer, intrinsic, incidentOcclusion, slopeX, true);
     const minUpAlign = Math.max(0.04, 0.115 - 0.08 * (roofSlopeDepth - 0.54));
     const rawEligible = new Uint8Array(count);
     const rawTau = new Float32Array(count).fill(1.0);
@@ -380,36 +305,13 @@ export function bakePropOrCanopyLayer(
         const isInteriorSolid = !thinOutline[i] || (cid >= 0 && !compHasInterior[cid]);
         if (!isInteriorSolid) continue;
 
-        traceIncidentRay(
-          x,
-          y,
-          i,
-          rx,
-          ry,
-          maxRay,
-          width,
-          height,
-          foreground,
-          compMap,
-          thinOutline,
-          normalY,
-          pixL,
-          pixA,
-          pixB,
-          topRun,
-          topBorderFullBleed,
-          croppedTopCol,
-          incidentOcclusion,
-          ray,
-        );
-        if (selfOcc[i]) ray.visibility = 0;
-
+        const vis = inc.visibility[i];
         const driftJ = (jitter[i] + 1.0) * 0.5;
         const tuftWave = smoothValueNoise2D(x / 18, y / 16, 173 + salt) * 2.0 - 1.0;
         const microClump = smoothValueNoise2D(x / 6.0, y / 5.5, 313 + salt);
         const cSpanY = cid >= 0 ? Math.max(1, compMaxY[cid] - compMinY[cid] + 1) : height;
 
-        if (hasTrueGroundSupport(x, y, i, cid) && cSpanY >= 16 && ray.visibility > 0.20) {
+        if (hasTrueGroundSupport(x, y, i, cid) && cSpanY >= 16 && vis > 0.20) {
           const driftH = 2.8 + 2.4 * driftJ;
           if (botRun[i] <= driftH) {
             isBasalDrift[i] = 1;
@@ -420,18 +322,18 @@ export function bakePropOrCanopyLayer(
         }
 
         const upAlign = normalX[i] * dirInX + normalY[i] * dirInY;
-        const cavityScore = cavity[i] + 0.22 * (1.0 - ray.visibility) + 0.14 * tuftWave;
+        const cavityScore = cavity[i] + 0.22 * (1.0 - vis) + 0.14 * tuftWave;
         const dampTop =
-          ray.visibility > 0.25 &&
-          !ray.hitCameraTop &&
-          ray.barriers === 0 &&
+          vis > 0.25 &&
+          !inc.hitCameraTop[i] &&
+          inc.barriers[i] === 0 &&
           upAlign >= minUpAlign &&
-          ray.depthToAir <= 3.5 + Math.min(28, smoothSpanY[i]) * 0.18 * (0.6 + roofSlopeDepth);
+          inc.depthToAir[i] <= 3.5 + Math.min(28, smoothSpanY[i]) * 0.18 * (0.6 + roofSlopeDepth);
         const creviceColony = cavityScore >= 0.34 && normalY[i] >= -0.15;
         if (dampTop || creviceColony) {
           rawEligible[i] = 1;
           rawTau[i] = dampTop
-            ? 0.16 + 0.44 * Math.min(1, ray.depthToAir / 12) + 0.12 * (1 - microClump)
+            ? 0.16 + 0.44 * Math.min(1, inc.depthToAir[i] / 12) + 0.12 * (1 - microClump)
             : 0.22 + 0.52 * Math.max(0, 1 - cavityScore) + 0.10 * driftJ;
         }
       }
@@ -446,7 +348,7 @@ export function bakePropOrCanopyLayer(
           const i = row + x;
           if (rawEligible[i] || !foreground[i]) continue;
           if (phaseMask && !phaseMask[i]) continue;
-          if (incidentOcclusion[i] >= 0.5 || selfOcc[i]) continue;
+          if (incidentOcclusion[i] >= 0.5 || inc.selfOcc[i]) continue;
           const cid = compMap[i];
           if (thinOutline[i] && (cid < 0 || compHasInterior[cid])) continue;
           const nL = rawEligible[i - 1] && compMap[i - 1] === cid;

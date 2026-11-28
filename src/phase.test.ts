@@ -1860,5 +1860,123 @@ describe("@xprite/phase causal counterfactuals, conservative entry points, and c
       }
     }
     expect(packedExtRank).toBeGreaterThan(0);
+
+    // 7. Continuous `shelter` windStrength scaling (no jump at 0 -> 0.01) & calm invariance on Modes B/C/D
+    const groundFull = solid(0, 0, w, h, 88, 145, 76);
+    const treeProp = solid(24, 16, 40, 40, 48, 118, 66);
+    const sh0 = bakeScenePhase(
+      [
+        { id: "g", role: LayerRole.Ground, zIndex: 0, pixels: groundFull },
+        { id: "t", role: LayerRole.Canopy, zIndex: 1, pixels: treeProp },
+      ],
+      { windAngle: 135, windStrength: 0 },
+    ).coupling.shelter;
+    const shTiny = bakeScenePhase(
+      [
+        { id: "g", role: LayerRole.Ground, zIndex: 0, pixels: groundFull },
+        { id: "t", role: LayerRole.Canopy, zIndex: 1, pixels: treeProp },
+      ],
+      { windAngle: 135, windStrength: 0.01 },
+    ).coupling.shelter;
+    let maxTinyDiff = 0;
+    for (let i = 0; i < w * h; i++) {
+      const d = Math.abs(shTiny[i] - sh0[i]);
+      if (d > maxTinyDiff) maxTinyDiff = d;
+    }
+    expect(maxTinyDiff).toBeLessThan(0.12);
+
+    for (const calmPreset of [PhasePresetId.CavityMoss, PhasePresetId.NeonRain, PhasePresetId.AutumnGolden]) {
+      const cA = bakeScenePhase(
+        [{ id: "prop", role: LayerRole.Prop, pixels: { width: w, height: h, data: circData } }],
+        {
+          preset: calmPreset,
+          windAngle: 35,
+          windStrength: 0,
+        },
+      );
+      const cB = bakeScenePhase(
+        [{ id: "prop", role: LayerRole.Prop, pixels: { width: w, height: h, data: circData } }],
+        {
+          preset: calmPreset,
+          windAngle: 145,
+          windStrength: 0,
+        },
+      );
+      expect(Array.from(cA.bakes[0].stageMap)).toEqual(Array.from(cB.bakes[0].stageMap));
+    }
+
+    // 8. Multi-biome ground cliff detection:
+    //    (a) cliff dropping onto a secondary biome (sand) is detected,
+    //    (b) flat dark soil bordering bright sand is NOT falsely flagged as a cliff,
+    //    (c) elevated stone plateau above a same-hue textured stone cliff stays intact.
+    const mgW = 128;
+    const mgH = 128;
+    const fillRect = (buf: Uint8ClampedArray, x0: number, y0: number, x1: number, y1: number, r: number, g: number, b: number) => {
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const at = (y * mgW + x) * 4;
+          buf[at] = r;
+          buf[at + 1] = g;
+          buf[at + 2] = b;
+          buf[at + 3] = 255;
+        }
+      }
+    };
+    // Case (a)+(c): grass bottom-left (primary), sand bottom-right (secondary), stone plateau top, textured stone cliff across full width
+    const multiCliffData = new Uint8ClampedArray(mgW * mgH * 4);
+    fillRect(multiCliffData, 0, 0, mgW, 56, 152, 168, 178); // upper stone plateau (matches stone hue)
+    for (let y = 56; y < 74; y++) {
+      for (let x = 0; x < mgW; x++) {
+        const at = (y * mgW + x) * 4;
+        const seam = y % 6 === 0 || x % 12 === 0;
+        const lit = y % 6 === 1;
+        multiCliffData[at] = seam ? 64 : lit ? 148 : 102;
+        multiCliffData[at + 1] = seam ? 72 : lit ? 162 : 114;
+        multiCliffData[at + 2] = seam ? 80 : lit ? 172 : 124;
+        multiCliffData[at + 3] = 255;
+      }
+    }
+    fillRect(multiCliffData, 0, 74, 72, mgH, 108, 168, 74); // primary grass biome
+    fillRect(multiCliffData, 72, 74, mgW, mgH, 214, 188, 130); // secondary sand biome
+    const multiCliffBake = bakeScenePhase(
+      [{ id: "g", role: LayerRole.Ground, pixels: { width: mgW, height: mgH, data: multiCliffData } }],
+      { preset: PhasePresetId.WinterSnow },
+    );
+    const multiCliffFrame = evaluateSceneFrame(multiCliffBake, { stage: 3.0, frontProgress: 0.72, particles: false });
+    // Cliff face above grass AND above secondary sand should stay rockier (delayed arrival) than flat grass/sand below
+    let cliffRankGrass = 0;
+    let cliffRankSand = 0;
+    let flatRankGrass = 0;
+    let flatRankSand = 0;
+    for (let y = 62; y < 72; y++) {
+      for (let x = 10; x < 60; x++) cliffRankGrass += multiCliffBake.bakes[0].continuousRank[y * mgW + x];
+      for (let x = 80; x < 120; x++) cliffRankSand += multiCliffBake.bakes[0].continuousRank[y * mgW + x];
+    }
+    for (let y = 90; y < 100; y++) {
+      for (let x = 10; x < 60; x++) flatRankGrass += multiCliffBake.bakes[0].continuousRank[y * mgW + x];
+      for (let x = 80; x < 120; x++) flatRankSand += multiCliffBake.bakes[0].continuousRank[y * mgW + x];
+    }
+    expect(cliffRankGrass / 500).toBeGreaterThan(flatRankGrass / 500 + 25);
+    expect(cliffRankSand / 400).toBeGreaterThan(flatRankSand / 400 + 25);
+    expect(multiCliffFrame.data.length).toBe(mgW * mgH * 4);
+
+    // Case (b): flat dark soil (top half) directly above flat bright sand (bottom half) -> NO false cliff delay
+    const flatBiomesData = new Uint8ClampedArray(mgW * mgH * 4);
+    fillRect(flatBiomesData, 0, 0, mgW, 60, 112, 92, 76); // flat dark soil
+    fillRect(flatBiomesData, 0, 60, mgW, mgH, 214, 188, 130); // flat bright sand
+    const flatBiomesBake = bakeScenePhase(
+      [{ id: "g", role: LayerRole.Ground, pixels: { width: mgW, height: mgH, data: flatBiomesData } }],
+      { preset: PhasePresetId.WinterSnow },
+    );
+    let soilBorderRank = 0;
+    let soilInteriorRank = 0;
+    for (let y = 46; y < 58; y++) {
+      for (let x = 20; x < 108; x++) soilBorderRank += flatBiomesBake.bakes[0].continuousRank[y * mgW + x];
+    }
+    for (let y = 16; y < 28; y++) {
+      for (let x = 20; x < 108; x++) soilInteriorRank += flatBiomesBake.bakes[0].continuousRank[y * mgW + x];
+    }
+    // False cliff penalty would push border rank > +90 above interior; broad snowbank swell alone stays < 35
+    expect(Math.abs(soilBorderRank - soilInteriorRank) / (12 * 88)).toBeLessThan(35);
   });
 });

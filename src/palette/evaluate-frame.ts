@@ -586,12 +586,12 @@ export function evaluateSceneFrame(
         : propMode === PropPhaseMode.EpiphyticMoss;
 
       // Keep crisp hard pixel-art pillow contours on 2.5D Props/Canopies in CryoBlanket (zero 4x4 checkerboard
-      // dither noise on small roof edges), while preserving gentle hoarfrost transitions on wide Ground/Path expanses.
+      // dither noise on small roof edges), while preserving soft powdery hoarfrost transitions on Ground/Path.
       const frostBandWidth =
         isPyrolysisMode
           ? 0.075
           : isGroundOrPath
-            ? 0.062
+            ? 0.078
             : 0;
       const delta = effectiveAccum - rankNorm;
 
@@ -613,7 +613,7 @@ export function evaluateSceneFrame(
         if (
           isCryoMode &&
           isGroundOrPath &&
-          delta < 0.11 &&
+          delta < 0.13 &&
           toneIdx === 4
         ) {
           toneIdx = 3;
@@ -639,6 +639,22 @@ export function evaluateSceneFrame(
               bake.continuousRank[idx] <= 22
             ? preset.rimColor // White-hot yellow magma core inside Tone-4 molten orange fissure!
             : preset.overlayRamp[toneIdx];
+
+        // Thin-to-thick powdery snow buildup on Ground/Path (`delta in [0, 0.085)`):
+        // gently blends early snow dusting over the underlying turf/stone so light snowfall reads as
+        // natural frost-thickening rather than stark opaque cutouts, reaching 100% opaque snow pillow at >= 0.085.
+        if (isCryoMode && isGroundOrPath && !isAdvancingRim && delta < 0.085) {
+          const curR = (packed >>> 16) & UINT8_MAX;
+          const curG = (packed >>> 8) & UINT8_MAX;
+          const curB = packed & UINT8_MAX;
+          const snowAlpha = 0.66 + 0.34 * (delta / 0.085);
+          col = [
+            Math.round(curR * (1 - snowAlpha) + col[0] * snowAlpha),
+            Math.round(curG * (1 - snowAlpha) + col[1] * snowAlpha),
+            Math.round(curB * (1 - snowAlpha) + col[2] * snowAlpha),
+            255,
+          ];
+        }
 
         // Pyrolysis 4-stage Blackbody Combustion & Charred Ash Gradient behind the advancing flame front:
         // - delta in [0, rimThreshold): White-hot / lemon-gold ignition core (`rimColor`)
@@ -803,15 +819,15 @@ export function evaluateSceneFrame(
           const fb = Math.round(curB * (1 - charStrength * 0.88) + charTarget[2] * charStrength * 0.45);
           packed = (fr << 16) | (fg << 8) | fb;
         } else {
-          // Organic aperiodic hoarfrost / powdery snow-crystal clusters (ZERO regular 4x4 Bayer chessboard grid!)
+          // Fine powdery hoarfrost / snow-crystal dusting (smoothly bridges bare turf into thin snow without vitiligo blobs!)
           const x = idx % width;
           const y = (idx / width) | 0;
-          const clumpN = smoothValueNoise2D(x / 3.4, y / 2.8, 701);
+          const clumpN = smoothValueNoise2D(x / 2.2, y / 2.0, 701);
           const grainN = hashU(x, y, 719);
-          const organicThresh = 0.68 * clumpN + 0.32 * grainN;
-          if (bandT * 0.94 > organicThresh) {
-            const frostCol = preset.overlayRamp[bandT > 0.62 ? 3 : 2];
-            const frostAlpha = bandT > 0.62 ? 0.72 : 0.44;
+          const organicThresh = 0.56 * clumpN + 0.44 * grainN;
+          if (bandT * 0.96 > organicThresh) {
+            const frostCol = preset.overlayRamp[bandT > 0.68 ? 3 : 2];
+            const frostAlpha = 0.24 + bandT * 0.34;
             const fr = Math.round(curR * (1 - frostAlpha) + frostCol[0] * frostAlpha);
             const fg = Math.round(curG * (1 - frostAlpha) + frostCol[1] * frostAlpha);
             const fb = Math.round(curB * (1 - frostAlpha) + frostCol[2] * frostAlpha);

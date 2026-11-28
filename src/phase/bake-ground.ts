@@ -86,19 +86,51 @@ export function analyzeGroundSurfaceIntrinsic(
     }
   }
 
-  // Dominant flat ground hue in Oklab (`bgL, bgA, bgB`):
-  // Secondary flat bright biomes (e.g. sand/plaza without a dark vertical face) are automatically
-  // rejected by `isShadedCliffFacade` below, while elevated stone plateaus of matching hue above a
-  // shaded stone cliff retain full vertical cliff-face detection!
+  // Multi-biome flat ground palette (up to 3 significant flat biomes: e.g. grass + sand + stone plateau).
+  // Matching each cliff foot against its OWN lower biome (`footMode`) lets cliffs dropping onto any
+  // secondary biome (sand, plaza, dirt) be detected while preventing an upper plateau of a different
+  // biome from fragmenting a same-hue stone cliff wall below it.
   const bgL = bestCount > 0 ? binSumL[bestBin] / bestCount : 0.65;
   const bgA = bestCount > 0 ? binSumA[bestBin] / bestCount : 0;
   const bgB = bestCount > 0 ? binSumB[bestBin] / bestCount : 0;
+  const terrainModes: Array<{ L: number; a: number; b: number }> = [{ L: bgL, a: bgA, b: bgB }];
+  if (bestCount > 0 && totalFlat > 0) {
+    const sortedBins: number[] = [];
+    for (let bIdx = 0; bIdx < BINS * BINS; bIdx++) {
+      if (
+        bIdx !== bestBin &&
+        binCounts[bIdx] >= Math.max(bestCount * 0.22, totalFlat * 0.14)
+      ) {
+        sortedBins.push(bIdx);
+      }
+    }
+    sortedBins.sort((x, y) => binCounts[y] - binCounts[x]);
+    for (const bIdx of sortedBins) {
+      if (terrainModes.length >= 3) break;
+      const mL = binSumL[bIdx] / binCounts[bIdx];
+      const mA = binSumA[bIdx] / binCounts[bIdx];
+      const mB = binSumB[bIdx] / binCounts[bIdx];
+      const distinct = terrainModes.every(
+        (m) => Math.sqrt(0.45 * (mL - m.L) ** 2 + (mA - m.a) ** 2 + (mB - m.b) ** 2) > 0.055,
+      );
+      if (distinct) terrainModes.push({ L: mL, a: mA, b: mB });
+    }
+  }
 
-  const isBaseTerrainAt = (idx: number): boolean => {
-    const dL = pixL[idx] - bgL;
-    const dA = pixA[idx] - bgA;
-    const dB = pixB[idx] - bgB;
+  const matchesModeAt = (idx: number, modeIdx: number): boolean => {
+    const mode = terrainModes[modeIdx];
+    const dL = pixL[idx] - mode.L;
+    if (dL < -0.075) return false;
+    const dA = pixA[idx] - mode.a;
+    const dB = pixB[idx] - mode.b;
     return Math.sqrt(0.28 * dL * dL + dA * dA + dB * dB) <= 0.056;
+  };
+
+  const matchTerrainModeAt = (idx: number): number => {
+    for (let m = 0; m < terrainModes.length; m++) {
+      if (matchesModeAt(idx, m)) return m;
+    }
+    return -1;
   };
 
   // Scale cliff detection bounds proportionally to scene resolution (works on 128px mini-maps through 512px+ scenes)
@@ -106,53 +138,72 @@ export function analyzeGroundSurfaceIntrinsic(
   const maxCliffH = Math.max(16, Math.round(height * 0.117));
   const minCliffW = Math.max(14, Math.round(width * 0.07));
   const baseProbeBelow = Math.max(6, Math.round(height * 0.04));
+  const bottomMargin = Math.max(4, minCliffH >> 1);
 
   for (let x = 0; x < width; x++) {
-    let runStart = -1;
-    for (let y = 0; y <= height; y++) {
+    for (let y = minCliffH; y < height - bottomMargin; y++) {
       const i = y * width + x;
-      const isElevated = y < height && foreground[i] && !isBaseTerrainAt(i);
-      if (isElevated) {
-        if (runStart < 0) runStart = y;
-      } else if (runStart >= 0) {
-        const runLen = y - runStart;
-        if (runLen >= minCliffH && y < height - Math.max(4, minCliffH >> 1)) {
-          let baseBelow = 0;
-          let baseBelowSumL = 0;
-          const checkEnd = Math.min(height, y + baseProbeBelow);
-          for (let gy = y; gy < checkEnd; gy++) {
-            const gi = gy * width + x;
-            if (foreground[gi] && isBaseTerrainAt(gi)) {
-              baseBelow++;
-              baseBelowSumL += pixL[gi];
-            }
-          }
-          if (baseBelow >= 2) {
-            const localBaseL = baseBelowSumL / baseBelow;
-            const wallTop = Math.max(runStart + 2, y - maxCliffH);
-            let minWallL = 1.0;
-            let sumWallL = 0;
-            let wallCnt = 0;
-            for (let wy = wallTop; wy < y; wy++) {
-              const wl = pixL[wy * width + x];
-              if (wl < minWallL) minWallL = wl;
-              sumWallL += wl;
-              wallCnt++;
-            }
-            const meanWallL = wallCnt > 0 ? sumWallL / wallCnt : localBaseL;
-            const isShadedCliffFacade =
-              minWallL < localBaseL - 0.08 && meanWallL < localBaseL - 0.045;
-            if (isShadedCliffFacade) {
-              for (let wy = wallTop; wy < y; wy++) {
-                const wi = wy * width + x;
-                isVerticalCliffFace[wi] = 1;
-                cliffTopDist[wi] = wy - wallTop;
-                cliffBotDist[wi] = y - 1 - wy;
-              }
-            }
-          }
+      if (!foreground[i]) continue;
+      const footMode = matchTerrainModeAt(i);
+      if (footMode < 0) continue;
+      const prevIdx = (y - 1) * width + x;
+      if (!foreground[prevIdx] || matchesModeAt(prevIdx, footMode)) continue;
+
+      // Verify genuine lower flat ground of `footMode` immediately below the cliff foot.
+      let baseBelow = 0;
+      let baseBelowSumL = 0;
+      const checkEnd = Math.min(height, y + baseProbeBelow);
+      for (let gy = y; gy < checkEnd; gy++) {
+        const gi = gy * width + x;
+        if (foreground[gi] && matchesModeAt(gi, footMode)) {
+          baseBelow++;
+          baseBelowSumL += pixL[gi];
         }
-        runStart = -1;
+      }
+      if (baseBelow < 2) continue;
+
+      // Trace upward through the non-footMode column to measure run height (up to maxCliffH + 2).
+      let runStart = y - 1;
+      const traceFloor = Math.max(0, y - maxCliffH - 4);
+      while (runStart > traceFloor) {
+        const upIdx = (runStart - 1) * width + x;
+        if (!foreground[upIdx] || matchesModeAt(upIdx, footMode)) break;
+        runStart--;
+      }
+      const runLen = y - runStart;
+      if (runLen < minCliffH) continue;
+
+      const localBaseL = baseBelowSumL / baseBelow;
+      const wallTop = Math.max(runStart + 2, y - maxCliffH);
+      let minWallL = 1.0;
+      let maxWallL = 0.0;
+      let sumWallL = 0;
+      let wallCnt = 0;
+      let flatOtherModeCnt = 0;
+      for (let wy = wallTop; wy < y; wy++) {
+        const wi = wy * width + x;
+        const wl = pixL[wi];
+        if (wl < minWallL) minWallL = wl;
+        if (wl > maxWallL) maxWallL = wl;
+        sumWallL += wl;
+        wallCnt++;
+        const wm = matchTerrainModeAt(wi);
+        if (wm >= 0 && wm !== footMode) flatOtherModeCnt++;
+      }
+      const meanWallL = wallCnt > 0 ? sumWallL / wallCnt : localBaseL;
+      // Reject flat uniform transitions between two distinct flat biomes (e.g. flat dark soil
+      // bordering bright sand) while preserving textured/creviced vertical cliff facades.
+      const isFlatOtherBiome =
+        wallCnt > 0 && flatOtherModeCnt / wallCnt >= 0.7 && maxWallL - minWallL < 0.08;
+      const isShadedCliffFacade =
+        !isFlatOtherBiome && minWallL < localBaseL - 0.08 && meanWallL < localBaseL - 0.045;
+      if (isShadedCliffFacade) {
+        for (let wy = wallTop; wy < y; wy++) {
+          const wi = wy * width + x;
+          isVerticalCliffFace[wi] = 1;
+          cliffTopDist[wi] = wy - wallTop;
+          cliffBotDist[wi] = y - 1 - wy;
+        }
       }
     }
   }
@@ -778,22 +829,26 @@ export function bakeGroundOrPathLayer(
 
       // -----------------------------------------------------------------------
       // Phenomenon 1 (Default): Continuous Cryosphere Blanket (WinterSnow - Fearing 2000 SIGGRAPH)
-      // Real snowfall progression (uniform sky-fall + micro-topography + material thermal inertia):
-      // - Avoids artificial Perlin "cow-spot" blobs by keeping macro drift subtle (±0.085) so snow
-      //   falls uniformly across the entire open sky instead of isolated 40px islands!
-      // - Grass (low thermal mass, upright fibrous blades) dusts uniformly across micro-tuft clumps
-      //   first (2-5px crisp clumps), then merges into a continuous blanket with grass tips poking through.
-      // - Stone pavers / mortar joints (high thermal mass) trap fine snow in crevices & along object
-      //   edges first while flat exposed stone centers clear longer!
+      // Real snowfall progression synchronized with 2.5D Props & Canopies:
+      // - Eliminates medium-scale "vitiligo / cow-spot" blobs by replacing 10-25px isotropic blotches
+      //   with (1) broad 64-90px wind-swept landscape snowbanks, (2) structural geometry anchors
+      //   (shorelines, wall/tree contact pockets, road shoulders, cliff rims), and (3) crisp 2-3px
+      //   pixel-art micro-dusting & genuine painted micro-relief matching tree/roof snow cluster scale.
+      // - Synchronizes median arrival (`~0.51`, spanning `[0.16..0.88]`) with buildings & canopies
+      //   (`~0.53..0.56`) so ground, plateaus, roofs, and trees build snow at a unified visual density!
       // -----------------------------------------------------------------------
-      const microClump = smoothValueNoise2D(x / (5.2 * sceneScale), y / (4.8 * sceneScale), 131 + salt);
+      const subClump = smoothValueNoise2D(
+        (x * 0.92 + y * 0.39) / (3.3 * sceneScale),
+        (-x * 0.39 + y * 0.92) / (3.3 * sceneScale),
+        131 + salt,
+      );
       const fineGrain = smoothValueNoise2D(
-        (x * 0.8 + y * 0.6) / (2.6 * sceneScale),
-        (-x * 0.6 + y * 0.8) / (2.6 * sceneScale),
+        (x * 0.8 + y * 0.6) / (2.2 * sceneScale),
+        (-x * 0.6 + y * 0.8) / (2.2 * sceneScale),
         157 + salt,
       );
-      // Stone/paved areas keep high microRelief fidelity so mortar crevices fill before flat paver centers;
-      // open turf blends fine pixel-clump topography with local grass relief so dusting spreads evenly!
+      // Symmetric, clamped surface relief so high-contrast stone pavers do not jump ahead of flat grass
+      const balancedRelief = Math.max(0.15, Math.min(0.85, 0.5 + paintedLightSignal[i] * 2.6));
       const isPavedOrRoad = path > 0.08;
       // Elevated walkway / bridge (`LayerRole.Path` with no underlying Ground — identical over water vs dry empty gully!):
       // preserve crisp dark structural ink outlines & plank gaps, pile thick bright snow pillows on rails/edges,
@@ -822,7 +877,7 @@ export function bakeGroundOrPathLayer(
           }
         }
       }
-      const edgeWave = (microClump - 0.5) * 3.8 + (driftWave - 0.5) * 2.4;
+      const edgeWave = (subClump - 0.5) * 3.4 + (driftWave - 0.5) * 2.2;
       const topEdgeWeight = isElevatedPath
         ? Math.max(0, Math.min(1, 1.0 - Math.max(0, elevatedTopDist - 1.2 - edgeWave * 0.45) / 5.5))
         : 0;
@@ -834,40 +889,70 @@ export function bakeGroundOrPathLayer(
         layer.role === LayerRole.Path &&
         (layer.thinOutline[i] === 1 || (paintedLightSignal[i] < -0.048 && normL < 0.28));
       const mortarCreviceBonus =
-        isPavedOrRoad && !isDeepPathSeam && microRelief < 0.45 ? (0.45 - microRelief) * 0.32 : 0;
-      const edgeTrapBonus = Math.min(0.08, ao * 0.14) + elevatedEdgeWeight * 0.16;
-      const tuftField = isPavedOrRoad
-        ? 0.55 * (1.0 - microRelief) + 0.30 * (1.0 - microClump) + 0.15 * (1.0 - fineGrain)
-        : 0.30 * (1.0 - microRelief) + 0.48 * (1.0 - microClump) + 0.22 * (1.0 - fineGrain);
-      const microPenalty = tuftField * (0.34 + 0.44 * microReliefWeight);
-      const shelterPenalty = sh * 0.56;
-      // Gentle wind-elongated drift modulation (±0.095 max — guides natural snowdrifts without creating cow-spot blobs!)
-      const alongW = x * wx - y * wy;
-      const acrossW = x * wy + y * wx;
-      const windDrift = smoothValueNoise2D(alongW / (44 * sceneScale), acrossW / (26 * sceneScale), 91 + salt);
-      const cohesiveDrift = 0.55 * driftWave + 0.45 * windDrift;
-      const waveMod = (0.5 - cohesiveDrift) * 0.19;
+        isPavedOrRoad && !isDeepPathSeam && microRelief < 0.45 ? (0.45 - microRelief) * 0.28 : 0;
+      // Structural snowdrift anchors: shoreline banks, road shoulders, cliff feet/lips, and sheltered wall/rock bases
+      const shoreAnchor =
+        layer.role === LayerRole.Ground && !isVerticalCliffFace[i] && distToWater[i] < 14
+          ? (1.0 - distToWater[i] / 14.0) * 0.085
+          : 0;
+      const roadShoulderAnchor =
+        !isElevatedPath && path > 0.04 && path < 0.42
+          ? Math.sin(((path - 0.04) / 0.38) * Math.PI) * 0.07
+          : 0;
+      const edgeTrapBonus =
+        Math.min(0.095, ao * 0.16) +
+        shoreAnchor +
+        roadShoulderAnchor +
+        elevatedEdgeWeight * 0.18;
+
+      // Broad, sweeping landscape snowdrifts (64-90px wind-elongated bands, zero 12px vitiligo blobs!)
+      const alongWind = x * wx + y * wy;
+      const crossWind = -x * wy + y * wx;
+      const broadWindBank = smoothValueNoise2D(
+        alongWind / (86 * sceneScale),
+        crossWind / (46 * sceneScale),
+        91 + salt,
+      );
+      const broadMeadowSwell = smoothValueNoise2D(
+        (x * 0.85 + y * 0.52) / (64 * sceneScale),
+        (-x * 0.52 + y * 0.85) / (64 * sceneScale),
+        113 + salt,
+      );
+      const landscapeDrift = 0.62 * broadWindBank + 0.38 * broadMeadowSwell;
+      // Stretch smooth noise (whose values cluster near 0.3..0.7) to fill [0..1] cleanly,
+      // matching `prop-deposition.ts`'s temporal spread so ground coverage tracks buildings/trees
+      // smoothly across 20% -> 37% -> 55% -> 78% -> 100% without a sudden jump at 50%!
+      const stretchedDrift = Math.max(0, Math.min(1, (landscapeDrift - 0.22) / 0.56));
+      const waveMod = (0.5 - stretchedDrift) * 0.28;
+
+      // Crisp 2-3px pixel-art dusting detail + genuine painted relief (stretched around 0.5)
+      const detailField = isPavedOrRoad
+        ? 0.54 * (1.0 - microRelief) + 0.26 * (1.0 - subClump) + 0.20 * (1.0 - fineGrain)
+        : 0.42 * (1.0 - balancedRelief) + 0.26 * (1.0 - subClump) + 0.32 * (1.0 - fineGrain);
+      const stretchedDetail = Math.max(0, Math.min(1, (detailField - 0.24) / 0.52));
+      const microMod = (stretchedDetail - 0.5) * (0.34 + 0.26 * microReliefWeight);
+      const shelterPenalty = sh * 0.36;
 
       // On elevated bridges/walkways, snow drifts organically from posts/edges across the planks with
       // smooth continuous gradients (never a flat horizontal step cutoff or straight stripe across planks!)
       // and keeps visibly filling plank centers all the way from 45% to 94%!
       const centerPlankPenalty =
-        0.30 + path * roadClearance * 0.52 + (1.0 - microClump) * 0.18 + (isDeepPathSeam ? 0.16 : 0);
+        0.16 + path * roadClearance * 0.44 + (1.0 - subClump) * 0.14 + (isDeepPathSeam ? 0.14 : 0);
       const effectivePathPenalty = isElevatedPath
-        ? 0.06 * elevatedEdgeWeight + centerPlankPenalty * (1.0 - elevatedEdgeWeight * 0.78)
+        ? 0.04 * elevatedEdgeWeight + centerPlankPenalty * (1.0 - elevatedEdgeWeight * 0.78)
         : isPavedOrRoad
-          ? path * roadClearance - mortarCreviceBonus + (isDeepPathSeam ? 0.13 : 0)
+          ? path * (roadClearance * 0.72) - mortarCreviceBonus + (isDeepPathSeam ? 0.11 : 0)
           : 0;
 
       const arrivalTau =
-        0.10 +
-        microPenalty +
+        0.48 +
+        microMod +
+        waveMod +
         shelterPenalty +
         effectivePathPenalty +
-        cliffPenalty +
-        waveMod -
+        cliffPenalty * 0.68 -
         edgeTrapBonus;
-      const clampedTau = Math.max(0.04, Math.min(0.96, arrivalTau));
+      const clampedTau = Math.max(0.06, Math.min(0.96, arrivalTau));
       const rank = Math.max(1, Math.min(254, Math.round(clampedTau * 254)));
       continuousRank[i] = rank;
 
@@ -898,7 +983,7 @@ export function bakeGroundOrPathLayer(
         const pillowRelief =
           effectiveSnowRelief +
           topEdgeWeight * 0.20 +
-          (microClump - 0.5) * 0.18 -
+          (subClump - 0.5) * 0.18 -
           botEdgeWeight * 0.14;
         if (isBottomOverhangFace || isDeepPathSeam) {
           toneMap[i] = 2;

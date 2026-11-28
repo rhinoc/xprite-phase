@@ -327,12 +327,22 @@ export function computeCrossLayerCoupling(
   }
 
   if (enabled) {
-    const isCalm = windStrength <= 1e-4;
+    // Scale horizontal shelter ray direction and length continuously with `windStrength`
+    // (0 = strict calm vertical overhead shelter, 0.35 = full default wind shelter, zero discontinuity near 0!)
+    const effW = Math.max(
+      0,
+      Math.min(1, Number.isFinite(windStrength) ? windStrength : DEFAULT_WIND_STRENGTH),
+    );
+    const windScale = Math.min(1, effW / DEFAULT_WIND_STRENGTH);
     const rad = windAngleDeg * RAD_PER_DEGREE;
-    const wx = isCalm ? 0 : Math.cos(rad);
-    const wy = isCalm ? -1 : -Math.sin(rad); // screen Y points down
+    const rawWx = windScale <= 1e-4 ? 0 : Math.cos(rad) * windScale;
+    const rawWy = windScale <= 1e-4 ? -1 : -Math.sin(rad) * windScale - (1 - windScale);
+    const rLen = Math.hypot(rawWx, rawWy) || 1;
+    const wx = rawWx / rLen;
+    const wy = rawWy / rLen;
     const minDim = Math.min(width, height);
-    const raymarchSteps = Math.max(6, Math.min(24, Math.round(minDim * 0.047)));
+    const baseSteps = Math.max(6, Math.min(24, Math.round(minDim * 0.047)));
+    const raymarchSteps = Math.max(4, Math.round(baseSteps * (0.45 + 0.55 * windScale)));
     const shelterSmoothRadius = Math.max(2, Math.min(6, Math.round(minDim * 0.012)));
 
     for (let y = 0; y < height; y++) {

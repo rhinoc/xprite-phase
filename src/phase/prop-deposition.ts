@@ -16,107 +16,19 @@ export function macroWave(x: number, y: number, salt: number): number {
   return (0.72 * n1 + 0.28 * n2) * 2.0 - 1.0;
 }
 
-export interface IncidentRaySample {
-  visibility: number;
-  depthToAir: number;
-  hitCameraTop: boolean;
-  barriers: number;
-}
-
-export function traceIncidentRay(
-  x: number,
-  y: number,
-  i: number,
-  rx: number,
-  ry: number,
-  maxRay: number,
-  width: number,
-  height: number,
-  foreground: Uint8Array,
-  compMap: Int32Array,
-  thinOutline: Uint8Array,
-  normalY: Float32Array,
-  pixL: Float32Array,
-  pixA: Float32Array,
-  pixB: Float32Array,
-  topRun: Uint16Array,
-  topBorderFullBleed: boolean,
-  croppedTopCol: Uint8Array,
-  crossOcclusion: Float32Array,
-  out: IncidentRaySample,
-): void {
-  const cid = compMap[i];
-  const crossOcc = crossOcclusion[i];
-  if (crossOcc >= 0.99) {
-    out.visibility = 0;
-    out.depthToAir = maxRay;
-    out.hitCameraTop = false;
-    out.barriers = 2;
-    return;
-  }
-  let exitedAir = false;
-  let depthToAir = maxRay;
-  let hitCameraTop = false;
-  let barriers = 0;
-  let selfOcc = 0;
-  let prevNonOutline = thinOutline[i] ? -1 : i;
-  let lastX = x;
-  let lastY = y;
-
-  for (let s = 1; s <= maxRay; s++) {
-    const qx = symRound(x + rx * s);
-    const qy = symRound(y + ry * s);
-    if (qx === lastX && qy === lastY) continue;
-    lastX = qx;
-    lastY = qy;
-
-    if (qx < 0 || qx >= width || qy < 0 || qy >= height) {
-      if (!exitedAir) {
-        const clampedX = Math.max(0, Math.min(width - 1, qx));
-        if (topBorderFullBleed || (qy < 0 && croppedTopCol[clampedX] === 1)) {
-          hitCameraTop = true;
-        } else {
-          depthToAir = s - 1;
-        }
-      }
-      break;
-    }
-
-    const q = qy * width + qx;
-    if (!foreground[q]) {
-      if (!exitedAir) {
-        exitedAir = true;
-        depthToAir = s - 1;
-      }
-      continue;
-    }
-
-    if (exitedAir) {
-      if (compMap[q] === cid) {
-        selfOcc = 1.0;
-        break;
-      }
-      continue;
-    }
-
-    if (thinOutline[q] && topRun[q] > 1) {
-      barriers++;
-    } else if (!thinOutline[q]) {
-      if (normalY[q] < -0.20) barriers++;
-      if (prevNonOutline >= 0) {
-        const dL = pixL[q] - pixL[prevNonOutline];
-        const dA = pixA[q] - pixA[prevNonOutline];
-        const dB = pixB[q] - pixB[prevNonOutline];
-        if (Math.sqrt(0.18 * dL * dL + dA * dA + dB * dB) > 0.095) barriers++;
-      }
-      prevNonOutline = q;
-    }
-  }
-
-  out.visibility = Math.max(0, 1.0 - Math.max(selfOcc, crossOcc));
-  out.depthToAir = depthToAir;
-  out.hitCameraTop = hitCameraTop;
-  out.barriers = barriers;
+export interface IncidentVisibilityField {
+  /** 1 where a same-component overhang blocks incoming precipitation along the parallel fall ray. */
+  readonly selfOcc: Uint8Array;
+  /** Component ID casting a shadow onto an air pixel (-1 if unobstructed air). */
+  readonly airShadowComp: Int32Array;
+  /** Continuous [0, 1] incoming visibility combining cross-layer `incidentOcclusion` and `selfOcc`. */
+  readonly visibility: Float32Array;
+  /** Ray steps inside solid foreground to open air along the incoming ray (0 at open-sky boundary). */
+  readonly depthToAir: Uint8Array;
+  /** 1 where the incoming ray exited the cropped top viewport border rather than open air. */
+  readonly hitCameraTop: Uint8Array;
+  /** Number of internal structural barriers (interior outlines, underside normals, Oklab jumps) crossed to air. */
+  readonly barriers: Uint8Array;
 }
 
 export function writeDirectArrival(
@@ -131,53 +43,130 @@ export function writeDirectArrival(
 }
 
 /**
- * Unified O(W * H) Bresenham parallel-ray self-occlusion & under-eave air-pocket shadow helper
- * using reflection-symmetric rounding (`symRound`) for exact left/right wind symmetry.
+ * Unified O(W * H) Bresenham parallel-ray incident transport shared across ALL 2.5D prop/canopy modes
+ * (`TopBlanket`, `AeolianDrift`, `FresnelWetSheen`, `FoliarSenescence`, `EpiphyticMoss`):
+ * computes same-component self-occlusion, under-eave air-pocket shadows, depth-to-air, cropped-top
+ * detection, and structural barrier counts in a single reflection-symmetric (`symRound`) sweep —
+ * eliminating per-pixel O(W * H * maxRay) raymarching!
  */
-export function computeSameCompOcclusion(
-  width: number,
-  height: number,
-  foreground: Uint8Array,
-  compMap: Int32Array,
+export function computeIncidentVisibilityField(
+  layer: LayerGBuffer25D,
+  intrinsic: PropCanopySurfaceIntrinsic,
+  incidentOcclusion: Float32Array,
   slopeX: number,
-): { selfOcc: Uint8Array; airShadowComp: Int32Array } {
+  includeDepthAndBarriers = true,
+): IncidentVisibilityField {
+  const { width, height, foreground, thinOutline, normalY } = layer;
+  const { compMap, pixL, pixA, pixB, topRun, topBorderFullBleed, croppedTopCol } = intrinsic;
   const count = width * height;
+
   const selfOcc = new Uint8Array(count);
   const airShadowComp = new Int32Array(count).fill(-1);
+  const visibility = new Float32Array(count);
+  const depthToAir = new Uint8Array(count);
+  const hitCameraTop = new Uint8Array(count);
+  const barriers = new Uint8Array(count);
+
   let prevComp = new Int32Array(width).fill(-1);
   let prevAir = new Uint8Array(width);
+  let prevDepth = new Uint8Array(width);
+  let prevHitTop = new Uint8Array(width);
+  let prevBarriers = new Uint8Array(width);
+  let prevNonOutIdx = new Int32Array(width).fill(-1);
+
   let curComp = new Int32Array(width).fill(-1);
   let curAir = new Uint8Array(width);
+  let curDepth = new Uint8Array(width);
+  let curHitTop = new Uint8Array(width);
+  let curBarriers = new Uint8Array(width);
+  let curNonOutIdx = new Int32Array(width).fill(-1);
 
   for (let y = 0; y < height; y++) {
     const shift = y === 0 ? 0 : symRound(slopeX * y) - symRound(slopeX * (y - 1));
     const row = y * width;
+    const prevRow = (y - 1) * width;
     for (let x = 0; x < width; x++) {
       const i = row + x;
       const upX = x + shift;
-      const pComp = y > 0 && upX >= 0 && upX < width ? prevComp[upX] : -1;
-      const pAir = y > 0 && upX >= 0 && upX < width ? prevAir[upX] : 0;
+      const hasPrev = y > 0 && upX >= 0 && upX < width;
+      const pComp = hasPrev ? prevComp[upX] : -1;
+      const pAir = hasPrev ? prevAir[upX] : 0;
+
       if (!foreground[i]) {
         curComp[x] = pComp;
         curAir[x] = pComp >= 0 ? 1 : 0;
         if (pComp >= 0) airShadowComp[i] = pComp;
-      } else {
-        const cid = compMap[i];
-        if (pComp === cid && pAir === 1) {
-          selfOcc[i] = 1;
+        if (includeDepthAndBarriers) {
+          curDepth[x] = 0;
+          curHitTop[x] = 0;
+          curBarriers[x] = 0;
+          curNonOutIdx[x] = -1;
         }
-        curComp[x] = cid;
-        curAir[x] = 0;
+        continue;
       }
+
+      const cid = compMap[i];
+      const isSelfBlocked = pComp === cid && pAir === 1 ? 1 : 0;
+      if (isSelfBlocked) selfOcc[i] = 1;
+      curComp[x] = cid;
+      curAir[x] = 0;
+
+      const crossOcc = incidentOcclusion[i];
+      visibility[i] = isSelfBlocked ? 0 : Math.max(0, 1.0 - crossOcc);
+
+      if (!includeDepthAndBarriers) continue;
+
+      const prevIdx = hasPrev ? prevRow + upX : -1;
+      if (!hasPrev) {
+        const clampedX = Math.max(0, Math.min(width - 1, upX));
+        const isCropped = topBorderFullBleed || (y === 0 && croppedTopCol[clampedX] === 1) ? 1 : 0;
+        curDepth[x] = 0;
+        curHitTop[x] = isCropped;
+        curBarriers[x] = 0;
+        curNonOutIdx[x] = thinOutline[i] ? -1 : i;
+      } else if (!foreground[prevIdx]) {
+        curDepth[x] = 0;
+        curHitTop[x] = 0;
+        curBarriers[x] = 0;
+        curNonOutIdx[x] = thinOutline[i] ? -1 : i;
+      } else {
+        curDepth[x] = Math.min(255, prevDepth[upX] + 1);
+        curHitTop[x] = prevHitTop[upX];
+        let b = prevBarriers[upX];
+        let pNonOut = prevNonOutIdx[upX];
+        if (thinOutline[prevIdx] && topRun[prevIdx] > 1) {
+          b = Math.min(255, b + 1);
+        } else if (!thinOutline[prevIdx]) {
+          if (normalY[prevIdx] < -0.20) b = Math.min(255, b + 1);
+          if (!thinOutline[i] && pNonOut >= 0) {
+            const dL = pixL[i] - pixL[pNonOut];
+            const dA = pixA[i] - pixA[pNonOut];
+            const dB = pixB[i] - pixB[pNonOut];
+            if (Math.sqrt(0.18 * dL * dL + dA * dA + dB * dB) > 0.095) {
+              b = Math.min(255, b + 1);
+            }
+          }
+        }
+        curBarriers[x] = b;
+        curNonOutIdx[x] = thinOutline[i] ? pNonOut : i;
+      }
+
+      depthToAir[i] = curDepth[x];
+      hitCameraTop[i] = curHitTop[x];
+      barriers[i] = curBarriers[x];
     }
-    const tc = prevComp;
-    prevComp = curComp;
-    curComp = tc;
-    const ta = prevAir;
-    prevAir = curAir;
-    curAir = ta;
+
+    let tmpI = prevComp; prevComp = curComp; curComp = tmpI;
+    let tmpU = prevAir; prevAir = curAir; curAir = tmpU;
+    if (includeDepthAndBarriers) {
+      tmpU = prevDepth; prevDepth = curDepth; curDepth = tmpU;
+      tmpU = prevHitTop; prevHitTop = curHitTop; curHitTop = tmpU;
+      tmpU = prevBarriers; prevBarriers = curBarriers; curBarriers = tmpU;
+      tmpI = prevNonOutIdx; prevNonOutIdx = curNonOutIdx; curNonOutIdx = tmpI;
+    }
   }
-  return { selfOcc, airShadowComp };
+
+  return { selfOcc, airShadowComp, visibility, depthToAir, hitCameraTop, barriers };
 }
 
 interface PropFacetClassification {
@@ -415,12 +404,12 @@ export function bakeTopBlanketOrAeolianDeposition(
 
   // 1. Exact O(W * H) diffuse-damped self-occlusion + under-eave air-pocket shadows
   const selfOccSlopeX = rawSlopeX * (1.0 - 0.55 * effScatter);
-  const { selfOcc: sameCompSelfOcc, airShadowComp } = computeSameCompOcclusion(
-    width,
-    height,
-    foreground,
-    compMap,
+  const { selfOcc: sameCompSelfOcc, airShadowComp } = computeIncidentVisibilityField(
+    layer,
+    intrinsic,
+    incidentOcclusion,
     selfOccSlopeX,
+    false,
   );
 
   const canAcceptPixel = (i: number): boolean => {
