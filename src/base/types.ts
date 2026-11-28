@@ -215,9 +215,14 @@ export interface LayerGBuffer25D {
   /** Effective artwork light azimuth in degrees (explicit custom override ?? auto-estimated ?? scene consensus ?? null), independent of wind. */
   readonly effectiveLightAngle: number | null;
   readonly heightField: Float32Array;
+  /** Stylized cluster-quantized 2.5D unit normals from `@xprite/lighter` (for crisp cel/pixel lighting). */
   readonly normalX: Float32Array;
   readonly normalY: Float32Array;
   readonly normalZ: Float32Array;
+  /** Continuous pre-quantization 2.5D unit geometric normals (free of 8-way cluster quantization & (0,0,1) collapse). */
+  readonly geomNormalX: Float32Array;
+  readonly geomNormalY: Float32Array;
+  readonly geomNormalZ: Float32Array;
   /** Normal texture produced by @xprite/lighter for direct engine export. */
   readonly normalMap: PixelBuffer;
   /** Mean curvature div(N) in [-1, 1]: > 0 convex ridge, < 0 concave valley. */
@@ -377,9 +382,11 @@ export interface LayerPhaseBake {
   readonly glareMap: Uint8Array;
   /** 0 = no crack, 1..250 = normalized progression along branching fracture filaments. */
   readonly crackMap: Uint8Array;
-  /** Morphological exterior extrusion type (LiftedOutline, ExtrudedCap, OverhangFilament). */
+  /** Morphological exterior extrusion type (LiftedOutline, ExtrudedCap, OverhangFilament, SurfaceTuft). */
   readonly extrudeKind: Uint8Array;
   readonly extrudeStage: Uint8Array;
+  /** Continuous arrival rank in [0..255] for smooth exterior growth (inherited from supporting interior pixel). */
+  readonly extrudeRank: Uint8Array;
   readonly extrudeTone: Uint8Array;
   /**
    * Compact single-texture RGBA8 export for game engine shaders (Godot / Unity / WebGL):

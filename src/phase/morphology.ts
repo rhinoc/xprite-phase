@@ -95,13 +95,14 @@ export function computeExteriorMorphology(
 ): {
   extrudeKind: Uint8Array;
   extrudeStage: Uint8Array;
+  extrudeRank: Uint8Array;
   extrudeTone: Uint8Array;
 } {
-  const { width, height, foreground, thinOutline, normalY, role, phaseMask, luminance, luminanceRange } =
-    layer;
+  const { width, height, foreground, thinOutline, normalY, role, phaseMask } = layer;
   const count = width * height;
   const extrudeKind = new Uint8Array(count);
   const extrudeStage = new Uint8Array(count);
+  const extrudeRank = new Uint8Array(count);
   const extrudeTone = new Uint8Array(count);
 
   const elevatedPathMask = options.elevatedPathMask;
@@ -113,7 +114,7 @@ export function computeExteriorMorphology(
     role === LayerRole.Water ||
     (role === LayerRole.Path && !isElevatedPathRole)
   ) {
-    return { extrudeKind, extrudeStage, extrudeTone };
+    return { extrudeKind, extrudeStage, extrudeRank, extrudeTone };
   }
 
   const enableOutlineLift = options.enableOutlineLift ?? true;
@@ -121,14 +122,14 @@ export function computeExteriorMorphology(
   const enableSurfaceTufts = options.enableSurfaceTufts ?? false;
   const incidentOcclusion = options.incidentOcclusion;
   const allowDest = (destIdx: number): boolean => !phaseMask || phaseMask[destIdx] !== 0;
-  const isOutlinedEdgeAt = (idx: number): boolean =>
-    thinOutline[idx] === 1 ||
-    (isElevatedPathRole && luminanceRange >= 0.12 && luminance[idx] < 0.25);
+  const rankToStage = (rank: number): number =>
+    rank <= 64 ? 1 : rank <= 128 ? 2 : rank <= 192 ? 3 : 4;
 
   if (enableOutlineLift) {
     // Pass 1:
-    // - Outlined pixel art (`thinOutline[i] === 1`, or dark top border on elevated Path): lift the dark outline 1px
-    //   upward into the air and turn the former top outline into bright snow (`toneMap = 4`), adding real 3D cap volume!
+    // - Outlined pixel art (`thinOutline[i] === 1`, populated upstream on both 3D roles and Path):
+    //   lift the dark outline 1px upward into air and turn the former top outline into bright snow (`toneMap = 4`),
+    //   inheriting the supporting cap's continuous rank so lifted outlines emerge smoothly with the advancing front!
     // - Lineless pixel art: emit a smooth, rounded 1px upward `ExtrudedCap` snow crown over wide continuous top runs.
     for (let y = 1; y < height - 2; y++) {
       const row = y * width;
@@ -145,23 +146,23 @@ export function computeExteriorMorphology(
         if (foreground[aboveIdx] || !allowDest(aboveIdx)) continue;
         if (incidentOcclusion && incidentOcclusion[i] >= 0.5) continue;
 
-        if (isOutlinedEdgeAt(i)) {
+        if (thinOutline[i] === 1) {
           const belowIdx = i + width;
           const capBelow = foreground[belowIdx] && stageMap[belowIdx] > 0;
           const capBelowLeft = x > 1 && foreground[belowIdx - 1] && stageMap[belowIdx - 1] > 0;
           const capBelowRight = x < width - 2 && foreground[belowIdx + 1] && stageMap[belowIdx + 1] > 0;
-          // Only lift top dark outlines into snow when at least 2 adjacent horizontal pixels below form a continuous cap
           if (!capBelow || (!capBelowLeft && !capBelowRight)) continue;
 
-          const liftedStage = 3;
+          const baseRank = continuousRank[belowIdx] > 0 ? continuousRank[belowIdx] : 140;
+          const liftedRank = Math.max(24, Math.min(242, baseRank + 18));
+          const liftedStage = rankToStage(liftedRank);
           stageMap[i] = liftedStage;
           toneMap[i] = 4;
-          continuousRank[i] = 165;
+          continuousRank[i] = liftedRank;
           extrudeKind[aboveIdx] = ExtrudeKind.LiftedOutline;
           extrudeStage[aboveIdx] = liftedStage;
+          extrudeRank[aboveIdx] = Math.min(246, liftedRank + 6);
         } else if (stageMap[i] > 0 && (normalY[i] >= 0.24 || isElevatedPathRole)) {
-          // Lineless top snow pillow: extrude a smooth 1px snow crown only in the interior of a continuous
-          // top snow run (`left` and `right` are both active foreground top snow, giving clean rounded pillow ends!)
           const leftActive =
             x > 1 &&
             foreground[i - 1] &&
@@ -176,8 +177,10 @@ export function computeExteriorMorphology(
             (!phaseMask || phaseMask[i + 1]);
           const belowSnow = foreground[i + width] && stageMap[i + width] > 0;
           if (leftActive && rightActive && belowSnow) {
+            const capRank = Math.max(48, Math.min(246, (continuousRank[i] || 120) + 14));
             extrudeKind[aboveIdx] = ExtrudeKind.ExtrudedCap;
-            extrudeStage[aboveIdx] = Math.max(2, Math.min(3, stageMap[i]));
+            extrudeStage[aboveIdx] = rankToStage(capRank);
+            extrudeRank[aboveIdx] = capRank;
             extrudeTone[aboveIdx] = 4;
           }
         }
@@ -189,12 +192,14 @@ export function computeExteriorMorphology(
       const row = y * width;
       for (let x = 1; x < width - 1; x++) {
         const i = row + x;
-        if (!foreground[i] || foreground[i - width] || stageMap[i] === 0 || !isOutlinedEdgeAt(i)) continue;
+        if (!foreground[i] || foreground[i - width] || stageMap[i] === 0 || thinOutline[i] !== 1) continue;
         if (isElevatedPathRole && !elevatedPathMask![i]) continue;
+        const sideRank = Math.min(248, (continuousRank[i] || 165) + 8);
         for (const nb of [i - 1, i + 1, i - width]) {
           if (!foreground[nb] && allowDest(nb) && extrudeKind[nb] === ExtrudeKind.None) {
             extrudeKind[nb] = ExtrudeKind.LiftedOutline;
             extrudeStage[nb] = stageMap[i];
+            extrudeRank[nb] = sideRank;
           }
         }
       }
@@ -211,19 +216,22 @@ export function computeExteriorMorphology(
         if (!foreground[i]) continue;
         if (phaseMask && !phaseMask[i]) continue;
         if (isElevatedPathRole && !elevatedPathMask![i]) continue;
-        // Skip ground-embedded basal snowdrift outlines so icicles never sprout downward into the ground snow
         if (stageMap[i] > 0 && thinOutline[i] && foreground[i - width]) continue;
         const isBottomOverhang =
           !foreground[i + width] && (normalY[i] < -0.25 || isElevatedPathRole);
         if (!isBottomOverhang) continue;
-        // Require actual deposited snow/moisture on or directly above this overhang before sprouting drips/icicles
         let hasDepositAbove = stageMap[i] > 0;
+        let supportRank = stageMap[i] > 0 ? continuousRank[i] : 0;
         for (let up = 1; up <= 8 && !hasDepositAbove && y - up >= 0; up++) {
           const ui = (y - up) * width + x;
           if (!foreground[ui]) break;
-          if (stageMap[ui] > 0) hasDepositAbove = true;
+          if (stageMap[ui] > 0) {
+            hasDepositAbove = true;
+            supportRank = continuousRank[ui];
+          }
         }
         if (hasDepositAbove && x % 3 === 0 && hashU(x, y, salt + 107) < prob) {
+          const baseRank = Math.max(72, Math.min(200, supportRank || 110));
           const length = 1 + Math.floor(hashU(x, y, salt + 109) * 3);
           for (let dy = 1; dy <= length; dy++) {
             const ty = y + dy;
@@ -231,12 +239,13 @@ export function computeExteriorMorphology(
             const ti = ty * width + x;
             if (!allowDest(ti)) break;
             if (extrudeKind[ti] === ExtrudeKind.None) {
+              const dripRank = Math.min(248, baseRank + dy * 18);
               extrudeKind[ti] = ExtrudeKind.OverhangFilament;
-              extrudeStage[ti] = dy === 1 ? 2 : 3;
+              extrudeStage[ti] = rankToStage(dripRank);
+              extrudeRank[ti] = dripRank;
               extrudeTone[ti] = dy === length ? 4 : 3;
             }
           }
-          // `MK_Drip` 2px-to-1px root taper on longer icicles / moss tendrils
           if (
             enableTaperedDrips &&
             length >= 2 &&
@@ -245,8 +254,10 @@ export function computeExteriorMorphology(
           ) {
             const rootSideIdx = (y + 1) * width + (x + 1);
             if (allowDest(rootSideIdx) && extrudeKind[rootSideIdx] === ExtrudeKind.None) {
+              const sideRank = Math.min(248, baseRank + 28);
               extrudeKind[rootSideIdx] = ExtrudeKind.OverhangFilament;
-              extrudeStage[rootSideIdx] = 3;
+              extrudeStage[rootSideIdx] = rankToStage(sideRank);
+              extrudeRank[rootSideIdx] = sideRank;
               extrudeTone[rootSideIdx] = 2;
             }
           }
@@ -263,23 +274,27 @@ export function computeExteriorMorphology(
         const i = row + x;
         if (!foreground[i] || foreground[i - width]) continue;
         if (phaseMask && !phaseMask[i]) continue;
-        const hasColonizedBase =
-          stageMap[i] > 0 || (y + 1 < height && foreground[i + width] && stageMap[i + width] > 0);
-        if (!hasColonizedBase || normalY[i] < 0.25) continue;
+        const hasSelf = stageMap[i] > 0;
+        const hasBelow = !hasSelf && y + 1 < height && foreground[i + width] && stageMap[i + width] > 0;
+        if ((!hasSelf && !hasBelow) || normalY[i] < 0.25) continue;
+        const baseRank = hasSelf ? continuousRank[i] : continuousRank[i + width];
         const h = hashU(x, y, salt + 211);
         if (x % 3 === 1 && h < 0.16) {
           const above1 = i - width;
           if (!foreground[above1] && allowDest(above1)) {
+            const tuftRank = Math.max(88, Math.min(238, (baseRank || 130) + 16));
             extrudeKind[above1] = ExtrudeKind.SurfaceTuft;
-            extrudeStage[above1] = 3;
+            extrudeStage[above1] = rankToStage(tuftRank);
+            extrudeRank[above1] = tuftRank;
             extrudeTone[above1] = 3;
-            // Occasional 2px V-tuft or blade tip (`sh_mk_grass_grow.fsh`)
             if (h < 0.065 && y >= 3) {
               const tipDx = (x & 1) === 0 ? 1 : -1;
               const sideBlade = above1 + tipDx;
               if (!foreground[sideBlade] && allowDest(sideBlade) && extrudeKind[sideBlade] === ExtrudeKind.None) {
+                const bladeRank = Math.min(248, tuftRank + 18);
                 extrudeKind[sideBlade] = ExtrudeKind.SurfaceTuft;
-                extrudeStage[sideBlade] = 4;
+                extrudeStage[sideBlade] = rankToStage(bladeRank);
+                extrudeRank[sideBlade] = bladeRank;
                 extrudeTone[sideBlade] = 4;
               }
             }
@@ -289,7 +304,7 @@ export function computeExteriorMorphology(
     }
   }
 
-  return { extrudeKind, extrudeStage, extrudeTone };
+  return { extrudeKind, extrudeStage, extrudeRank, extrudeTone };
 }
 
 /**

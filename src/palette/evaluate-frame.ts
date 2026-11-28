@@ -191,13 +191,16 @@ export function evaluateSceneFrame(
     bake: LayerPhaseBake,
     idx: number,
   ): void {
+    const meltRatio = meltFreezeAt[idx];
     const effectiveStage = Math.max(0, stage - meltStagesAt[idx]);
+    const effectiveAccum = Math.max(0, accumProgress - meltRatio * 1.15);
     const extKind = bake.extrudeKind[idx];
-    if (
-      !scene.layeredCoupling ||
-      extKind === ExtrudeKind.None ||
-      bake.extrudeStage[idx] > effectiveStage
-    ) {
+    const extRank = bake.extrudeRank[idx];
+    const activeByRank =
+      extRank > 0
+        ? effectiveAccum >= extRank / 254.0 && effectiveAccum > 0.001
+        : bake.extrudeStage[idx] <= effectiveStage;
+    if (!scene.layeredCoupling || extKind === ExtrudeKind.None || !activeByRank) {
       return;
     }
     let col: Rgba;
@@ -296,6 +299,7 @@ export function evaluateSceneFrame(
     }
 
     let packed = gradedBase[idx];
+    let overlayNormalKind: 0 | 1 | 2 = 0; // 0 = base surface, 1 = pillowed snow/sand/moss, 2 = flat frozen ice
     const isSynchronizedWavefront =
       waterMode === WaterPhaseMode.SynchronizedWavefront;
 
@@ -491,6 +495,9 @@ export function evaluateSceneFrame(
           ];
         }
         packed = packRgb(col);
+        if (waterMode === WaterPhaseMode.StefanFreeze || waterMode === WaterPhaseMode.MagmaCrust) {
+          overlayNormalKind = 2;
+        }
       } else if (waterMode === WaterPhaseMode.DroughtRecession && effectiveFront > 0.01) {
         // Blown desert silt turns remaining open water progressively murky/turbid ochre-olive,
         // strongest near the receding sandy shoreline while preserving painted water wave highlights!
@@ -773,6 +780,9 @@ export function evaluateSceneFrame(
         }
 
         packed = packRgb(col);
+        if (isCryoMode || isMossMode || groundMode === GroundPhaseMode.AeolianSand) {
+          overlayNormalKind = 1;
+        }
       } else if (
         delta >= -frostBandWidth &&
         (isCryoMode || isPyrolysisMode)
@@ -847,9 +857,27 @@ export function evaluateSceneFrame(
       outData[dstAt + 3] = dstA >= UINT8_MAX ? UINT8_MAX : Math.round(outA * UINT8_MAX);
       compPackedRgb[idx] = (outR << 16) | (outG << 8) | outB;
     }
-    compNx[idx] = layer.normalX[idx];
-    compNy[idx] = layer.normalY[idx];
-    compNz[idx] = layer.normalZ[idx];
+    // Update composite 2.5D normals cleanly: skip faint semi-transparent anti-aliased fringes over opaque bases,
+    // flatten normals on frozen ice/crust, and softly pillow normals on thick snow/sand/moss deposits!
+    if (srcA >= 64 || dstA < 128) {
+      if (overlayNormalKind === 2) {
+        compNx[idx] = 0;
+        compNy[idx] = 0;
+        compNz[idx] = 1;
+      } else if (overlayNormalKind === 1) {
+        const bx = layer.normalX[idx] * 0.55;
+        const by = layer.normalY[idx] * 0.55 + 0.16;
+        const bz = layer.normalZ[idx] * 0.55 + 0.42;
+        const bLen = Math.hypot(bx, by, bz) || 1;
+        compNx[idx] = bx / bLen;
+        compNy[idx] = by / bLen;
+        compNz[idx] = bz / bLen;
+      } else {
+        compNx[idx] = layer.normalX[idx];
+        compNy[idx] = layer.normalY[idx];
+        compNz[idx] = layer.normalZ[idx];
+      }
+    }
   }
 
   const drawParticle = (pt: EvaluatedParticle): void => {

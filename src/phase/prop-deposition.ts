@@ -212,7 +212,6 @@ function classifyPropFacet(
     smoothNx,
     smoothNy,
     silNormalY,
-    heightNy,
     flankCatchiness,
     contourRise,
     contourEaveY,
@@ -241,16 +240,18 @@ function classifyPropFacet(
   const matMatch = upperFacetMatch[i];
 
   let effNy = smoothNy[i];
+  // When stylized cluster-quantized normal collapses to (0,0,1), consume upstream pre-quantization `geomNormalY` directly!
   if (Math.hypot(smoothNx[i], effNy) < 0.04) {
+    const geomNy = layer.geomNormalY[i];
     if (
       contourRise[i] >= 4 &&
       y <= contourEaveY[i] &&
       flankCatchiness[i] >= 0.08 &&
       silNormalY[i] >= 0.42 &&
-      heightNy[i] >= 0.04
+      geomNy >= 0.04
     ) {
       const poleWeight = Math.max(0, Math.min(1, (silNormalY[i] - 0.35) / 0.55));
-      effNy = Math.min(0.55, Math.max(heightNy[i] * 1.6, silNormalY[i] * 0.42)) * poleWeight;
+      effNy = Math.min(0.55, Math.max(geomNy * 0.95, silNormalY[i] * 0.42)) * poleWeight;
     }
   }
   const silSkyNy = silNormalY[i] >= 0.14 ? silNormalY[i] * 0.78 : -1.0;

@@ -36,8 +36,6 @@ export interface PropCanopySurfaceIntrinsic {
   /** Lighting-invariant geometric silhouette normals (-1 left / +1 right, +1 up / -1 down on outer curved flanks). */
   readonly silNormalX: Float32Array;
   readonly silNormalY: Float32Array;
-  /** Pre-quantization continuous 2.5D heightField vertical slope (recovers convex dome slope when facet quantization collapses a large soft-shaded cluster to (0,0,1)). */
-  readonly heightNy: Float32Array;
   /** Local 3D flank catchiness in [0, 1] (0 on flat uniform 2D cards/facades, >0 on curved/faceted/textured 3D flanks). */
   readonly flankCatchiness: Float32Array;
   /** 3x3 intra-component smoothed luminance & per-component stats. */
@@ -147,7 +145,6 @@ export function analyzePropCanopySurfaceIntrinsic(
     localRelief,
     silNormalX,
     silNormalY,
-    heightNy,
     flankCatchiness,
     smoothLum,
     compMeanLum,
@@ -1284,7 +1281,6 @@ export function analyzePropCanopySurfaceIntrinsic(
     localRelief,
     silNormalX,
     silNormalY,
-    heightNy,
     flankCatchiness,
     smoothLum,
     compMeanLum,

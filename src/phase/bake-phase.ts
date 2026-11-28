@@ -323,6 +323,7 @@ export function createScenePhaseBaker(
         let crackMap: Uint8Array = new Uint8Array(count);
         let extrudeKind: Uint8Array = new Uint8Array(count);
         let extrudeStage: Uint8Array = new Uint8Array(count);
+        let extrudeRank: Uint8Array = new Uint8Array(count);
         let extrudeTone: Uint8Array = new Uint8Array(count);
 
         if (
@@ -340,6 +341,7 @@ export function createScenePhaseBaker(
             crackMap,
             extrudeKind,
             extrudeStage,
+            extrudeRank,
             extrudeTone,
             phaseMapTexture: packPhaseMapTexture(
               width,
@@ -351,6 +353,7 @@ export function createScenePhaseBaker(
               crackMap,
               extrudeKind,
               extrudeStage,
+              extrudeRank,
               extrudeTone,
               preset.erodeOnFinalStage,
             ),
@@ -424,6 +427,7 @@ export function createScenePhaseBaker(
               );
               extrudeKind = ext.extrudeKind;
               extrudeStage = ext.extrudeStage;
+              extrudeRank = ext.extrudeRank;
               extrudeTone = ext.extrudeTone;
             }
           }
@@ -520,6 +524,7 @@ export function createScenePhaseBaker(
             );
             extrudeKind = ext.extrudeKind;
             extrudeStage = ext.extrudeStage;
+            extrudeRank = ext.extrudeRank;
             extrudeTone = ext.extrudeTone;
           }
         }
@@ -534,6 +539,7 @@ export function createScenePhaseBaker(
           crackMap,
           extrudeKind,
           extrudeStage,
+          extrudeRank,
           extrudeTone,
           preset.erodeOnFinalStage,
         );
@@ -548,6 +554,7 @@ export function createScenePhaseBaker(
           crackMap,
           extrudeKind,
           extrudeStage,
+          extrudeRank,
           extrudeTone,
           phaseMapTexture,
         };
@@ -590,6 +597,7 @@ function packPhaseMapTexture(
   crackMap: Uint8Array,
   extrudeKind: Uint8Array,
   extrudeStage: Uint8Array,
+  extrudeRank: Uint8Array,
   extrudeTone: Uint8Array,
   erodeOnFinalStage: boolean,
 ): PixelBuffer {
@@ -601,6 +609,7 @@ function packPhaseMapTexture(
     if (st === 0 && continuousRank[i] === 0 && ext === ExtrudeKind.None) continue;
 
     const effectiveStage = st > 0 ? st : extrudeStage[i];
+    const effectiveRank = st > 0 ? continuousRank[i] : extrudeRank[i];
     const effectiveTone = st > 0 ? toneMap[i] : extrudeTone[i];
     let flags = effectiveStage & PhaseMapFlag.StageMask;
     if (glareMap[i]) flags |= PhaseMapFlag.GlareStreak;
@@ -611,7 +620,7 @@ function packPhaseMapTexture(
     if (erodeOnFinalStage) flags |= PhaseMapFlag.ErodeOnFinalStage;
 
     const at = i * 4;
-    data[at] = continuousRank[i];
+    data[at] = effectiveRank;
     data[at + 1] = effectiveTone;
     data[at + 2] = flags;
     data[at + 3] = crackMap[i] > 0 ? Math.min(250, 200 + Math.round(crackMap[i] / 5)) : UINT8_MAX;

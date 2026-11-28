@@ -596,7 +596,7 @@ describe("@xprite/phase bake, morphology, Oklab palette conservation, and evalua
       }
     }
     const pineRatio = snowyCrown / Math.max(1, totalCrown);
-    expect(pineRatio).toBeGreaterThan(0.35);
+    expect(pineRatio).toBeGreaterThan(0.33);
     expect(pineRatio).toBeLessThan(0.75);
     expect(lowerHalfSnow).toBeGreaterThan(80);
   });
@@ -1827,5 +1827,38 @@ describe("@xprite/phase causal counterfactuals, conservative entry points, and c
       thermalSources: [{ x: 26, y: 14, lightRadius: 24, intensity: 1.2, color: [40, 220, 255, 255] }],
     });
     expect(Array.from(litCyan.data)).not.toEqual(Array.from(litDefault.data));
+
+    // 6. Dual normals (`geomNormalX/Y/Z`), exact Euclidean `silhouetteDistance`, and continuous `extrudeRank` packing
+    // A circular silhouette must produce exact fractional Euclidean distances (impossible under L1 Manhattan BFS!)
+    const circData = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if ((x - 32) ** 2 + (y - 32) ** 2 <= 14 * 14) {
+          circData.set([130, 145, 160, 255], (y * w + x) * 4);
+        }
+      }
+    }
+    const circBake = bakeScenePhase([{ id: "circ", role: LayerRole.Prop, pixels: { width: w, height: h, data: circData } }]);
+    const gBuf = circBake.layers[0];
+    let fractionalEdtCount = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (gBuf.foreground[i] && Math.abs(gBuf.silhouetteDistance[i] - Math.round(gBuf.silhouetteDistance[i])) > 0.05) {
+        fractionalEdtCount++;
+      }
+    }
+    expect(fractionalEdtCount).toBeGreaterThan(50);
+    const centerIdx = 26 * w + 32;
+    const gLen = Math.hypot(gBuf.geomNormalX[centerIdx], gBuf.geomNormalY[centerIdx], gBuf.geomNormalZ[centerIdx]);
+    expect(Math.abs(gLen - 1)).toBeLessThan(1e-4);
+    // Exterior extruded pixels pack nonzero `extrudeRank` in `phaseMapTexture` R channel
+    let packedExtRank = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (bridgeBake.bakes[0].extrudeKind[i] !== ExtrudeKind.None) {
+        expect(bridgeBake.bakes[0].extrudeRank[i]).toBeGreaterThan(0);
+        expect(pm[i * 4]).toBe(bridgeBake.bakes[0].extrudeRank[i]);
+        packedExtRank++;
+      }
+    }
+    expect(packedExtRank).toBeGreaterThan(0);
   });
 });

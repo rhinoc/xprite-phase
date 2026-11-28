@@ -106,6 +106,9 @@ export function reconstructLayerGBuffer25D(
   const normalX = new Float32Array(count);
   const normalY = new Float32Array(count);
   const normalZ = new Float32Array(count);
+  const geomNormalX = new Float32Array(count);
+  const geomNormalY = new Float32Array(count);
+  const geomNormalZ = new Float32Array(count);
   const pixL = new Float32Array(count);
   const pixA = new Float32Array(count);
   const pixB = new Float32Array(count);
@@ -175,6 +178,7 @@ export function reconstructLayerGBuffer25D(
       heightField[i] =
         1.2 * (0.55 * normL + 0.45 * Math.max(0, Math.min(1, 0.5 + paintedSignal[i] * 2.2)));
       normalZ[i] = 1;
+      geomNormalZ[i] = 1;
       const at = i * 4;
       nmData[at] = 128;
       nmData[at + 1] = 128;
@@ -205,6 +209,7 @@ export function reconstructLayerGBuffer25D(
       mergeOutlines: true,
       invertY: false,
       paintedLightInfluence,
+      includeContinuousDirections: true,
       ...(wrappedCustomAngle !== undefined ? { paintedLightAngle: wrappedCustomAngle } : {}),
     });
 
@@ -217,7 +222,11 @@ export function reconstructLayerGBuffer25D(
     lumRange = Math.max(MIN_LUMINANCE_RANGE, maxLum - minLum);
     labels = seg.labels;
     thinOutline = geom.thinOutline;
-    silhouetteDistance = geom.silhouetteDistance;
+    // Upgrade 4-connected L1 silhouette distance to exact isotropic Meijster Euclidean EDT
+    silhouetteDistance =
+      foregroundArea > 0
+        ? exactEuclideanDistanceTransform(width, height, (i) => !fg[i])
+        : new Float32Array(count);
     paintedSignal = geom.lightSignal;
     estimatedLightAngle = geom.paintedLight?.angle ?? null;
     estimatedLightFit = geom.paintedLight?.fit ?? 0;
@@ -258,9 +267,10 @@ export function reconstructLayerGBuffer25D(
       };
     });
 
-    // Use `@xprite/lighter`'s native unit Float32 directions faithfully (preserving `mergeOutlines`
-    // and exact custom/auto `paintedLightAngle` response without re-injecting raw heightField luminance dips).
+    // Populate BOTH stylized cluster-quantized directions (`normalX/Y/Z`) AND continuous pre-quantization
+    // geometric directions (`geomNormalX/Y/Z`) directly from `@xprite/lighter`.
     const dirs = geom.directions;
+    const contDirs = geom.continuousDirections ?? dirs;
     for (let i = 0; i < count; i++) {
       if (!fg[i]) continue;
       const nx = dirs[i * 3];
@@ -270,6 +280,14 @@ export function reconstructLayerGBuffer25D(
       normalX[i] = nx / len;
       normalY[i] = ny / len;
       normalZ[i] = nz / len;
+
+      const gx = contDirs[i * 3];
+      const gy = contDirs[i * 3 + 1];
+      const gz = contDirs[i * 3 + 2];
+      const gLen = Math.hypot(gx, gy, gz) || 1;
+      geomNormalX[i] = gx / gLen;
+      geomNormalY[i] = gy / gLen;
+      geomNormalZ[i] = gz / gLen;
     }
   }
 
@@ -309,7 +327,8 @@ export function reconstructLayerGBuffer25D(
         ]
       : DEFAULT_OUTLINE_COLOR;
 
-  // Mean Curvature kappa = div(N) and Cavity Occlusion C(x, y)
+  // Mean Curvature kappa = div(geomN) on continuous pre-quantization normals (smooth interior curvature,
+  // free of 1px facet-quantization spikes) and Cavity Occlusion C(x, y).
   const curvature = new Float32Array(count);
   const cavity = new Float32Array(count);
   for (let y = 0; y < height; y++) {
@@ -317,11 +336,11 @@ export function reconstructLayerGBuffer25D(
     for (let x = 0; x < width; x++) {
       const i = row + x;
       if (!fg[i]) continue;
-      const nL = x > 0 && fg[i - 1] ? normalX[i - 1] : normalX[i];
-      const nR = x < width - 1 && fg[i + 1] ? normalX[i + 1] : normalX[i];
-      const nU = y > 0 && fg[i - width] ? normalY[i - width] : normalY[i];
-      const nD = y < height - 1 && fg[i + width] ? normalY[i + width] : normalY[i];
-      const divN = (nR - nL - (nD - nU)) * 0.85;
+      const nL = x > 0 && fg[i - 1] ? geomNormalX[i - 1] : geomNormalX[i];
+      const nR = x < width - 1 && fg[i + 1] ? geomNormalX[i + 1] : geomNormalX[i];
+      const nU = y > 0 && fg[i - width] ? geomNormalY[i - width] : geomNormalY[i];
+      const nD = y < height - 1 && fg[i + width] ? geomNormalY[i + width] : geomNormalY[i];
+      const divN = (nR - nL - (nD - nU)) * 1.35;
       curvature[i] = Math.max(-1, Math.min(1, divN));
       const crevice = Math.max(0, -paintedSignal[i] * 2.5);
       cavity[i] = Math.max(0, Math.min(1, 0.72 * Math.max(0, -curvature[i]) + 0.28 * crevice));
@@ -411,8 +430,8 @@ export function reconstructLayerGBuffer25D(
         const idx1 = (y - 1) * width + colX;
         const idx2 = (y - 2) * width + colX;
         const hasConcaveCrease =
-          (fg[idx1] === 1 && (curvature[idx1] < -0.15 || normalY[idx1] < -0.15)) ||
-          (fg[idx2] === 1 && (curvature[idx2] < -0.15 || normalY[idx2] < -0.15));
+          (fg[idx1] === 1 && (curvature[idx1] < -0.10 || normalY[idx1] < -0.15)) ||
+          (fg[idx2] === 1 && (curvature[idx2] < -0.10 || normalY[idx2] < -0.15));
         return hasConcaveCrease;
       };
       let wideValleySpan = isGeometricCreaseAboveAt(x);
@@ -487,6 +506,9 @@ export function reconstructLayerGBuffer25D(
     normalX,
     normalY,
     normalZ,
+    geomNormalX,
+    geomNormalY,
+    geomNormalZ,
     normalMap,
     curvature,
     cavity,

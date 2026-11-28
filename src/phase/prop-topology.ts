@@ -43,7 +43,6 @@ export interface PropTopologyIntrinsic {
   readonly localRelief: Float32Array;
   readonly silNormalX: Float32Array;
   readonly silNormalY: Float32Array;
-  readonly heightNy: Float32Array;
   readonly flankCatchiness: Float32Array;
   readonly smoothLum: Float32Array;
   readonly compMeanLum: Float32Array;
@@ -561,10 +560,8 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
   const localRelief = new Float32Array(count);
   const silNormalX = new Float32Array(count);
   const silNormalY = new Float32Array(count);
-  const heightNy = new Float32Array(count);
   const flankCatchiness = new Float32Array(count);
   const silDist = layer.silhouetteDistance;
-  const hField = layer.heightField;
 
   for (let y = 0; y < height; y++) {
     const row = y * width;
@@ -589,15 +586,6 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
         silNormalX[i] = (gx / glen) * flankFade;
         silNormalY[i] = (gy / glen) * flankFade;
       }
-      const hC = hField[i];
-      const hL = x > 0 && foreground[i - 1] ? hField[i - 1] : hC;
-      const hR = x < width - 1 && foreground[i + 1] ? hField[i + 1] : hC;
-      const hU = y > 0 && foreground[i - width] ? hField[i - width] : hC;
-      const hD = y < height - 1 && foreground[i + width] ? hField[i + width] : hC;
-      const dHx = -(hR - hL) * 0.5;
-      const dHy = (hD - hU) * 0.5;
-      const hLen = Math.hypot(dHx, dHy, 1.0) || 1;
-      heightNy[i] = dHy / hLen;
     }
   }
 
@@ -775,7 +763,6 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
     localRelief,
     silNormalX,
     silNormalY,
-    heightNy,
     flankCatchiness,
     smoothLum,
     compMeanLum,
