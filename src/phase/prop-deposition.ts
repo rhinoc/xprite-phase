@@ -69,6 +69,7 @@ export function computeIncidentVisibilityField(
 
   let prevComp = new Int32Array(width).fill(-1);
   let prevAir = new Uint8Array(width);
+  let prevBlocked = new Uint8Array(width);
   let prevDepth = new Uint8Array(width);
   let prevHitTop = new Uint8Array(width);
   let prevBarriers = new Uint8Array(width);
@@ -76,6 +77,7 @@ export function computeIncidentVisibilityField(
 
   let curComp = new Int32Array(width).fill(-1);
   let curAir = new Uint8Array(width);
+  let curBlocked = new Uint8Array(width);
   let curDepth = new Uint8Array(width);
   let curHitTop = new Uint8Array(width);
   let curBarriers = new Uint8Array(width);
@@ -91,10 +93,12 @@ export function computeIncidentVisibilityField(
       const hasPrev = y > 0 && upX >= 0 && upX < width;
       const pComp = hasPrev ? prevComp[upX] : -1;
       const pAir = hasPrev ? prevAir[upX] : 0;
+      const pBlocked = hasPrev ? prevBlocked[upX] : 0;
 
       if (!foreground[i]) {
         curComp[x] = pComp;
         curAir[x] = pComp >= 0 ? 1 : 0;
+        curBlocked[x] = 0;
         if (pComp >= 0) airShadowComp[i] = pComp;
         if (includeDepthAndBarriers) {
           curDepth[x] = 0;
@@ -106,10 +110,20 @@ export function computeIncidentVisibilityField(
       }
 
       const cid = compMap[i];
-      const isSelfBlocked = pComp === cid && pAir === 1 ? 1 : 0;
+      // Once a ray exits `cid` into air under an overhang and re-enters `cid`, keep the shadow
+      // active across the shallow receiving surface rim (up to 4 ray steps deep, preventing Mode B/C
+      // row-2 leaks under overhangs without tunneling 25+ px through solid towers into lower front arches!).
+      const nextBlocked =
+        pComp === cid && pAir === 1
+          ? 4
+          : pComp === cid && pBlocked > 1
+            ? pBlocked - 1
+            : 0;
+      const isSelfBlocked = nextBlocked > 0 ? 1 : 0;
       if (isSelfBlocked) selfOcc[i] = 1;
       curComp[x] = cid;
       curAir[x] = 0;
+      curBlocked[x] = nextBlocked;
 
       const crossOcc = incidentOcclusion[i];
       visibility[i] = isSelfBlocked ? 0 : Math.max(0, 1.0 - crossOcc);
@@ -118,8 +132,9 @@ export function computeIncidentVisibilityField(
 
       const prevIdx = hasPrev ? prevRow + upX : -1;
       if (!hasPrev) {
-        const clampedX = Math.max(0, Math.min(width - 1, upX));
-        const isCropped = topBorderFullBleed || (y === 0 && croppedTopCol[clampedX] === 1) ? 1 : 0;
+        // Only true top-edge exits (`y === 0`) can be cropped by the viewport top border — never lateral exits!
+        const isCropped =
+          y === 0 && (topBorderFullBleed || croppedTopCol[x] === 1) ? 1 : 0;
         curDepth[x] = 0;
         curHitTop[x] = isCropped;
         curBarriers[x] = 0;
@@ -133,18 +148,21 @@ export function computeIncidentVisibilityField(
         curDepth[x] = Math.min(255, prevDepth[upX] + 1);
         curHitTop[x] = prevHitTop[upX];
         let b = prevBarriers[upX];
-        let pNonOut = prevNonOutIdx[upX];
-        if (thinOutline[prevIdx] && topRun[prevIdx] > 1) {
+        const pNonOut = prevNonOutIdx[upX];
+        // An outline pixel is an INTERNAL structural seam iff the ray already passed through
+        // an interior non-outline surface (`pNonOut >= 0`); exterior outlines around silhouettes stay 0 barriers!
+        if (thinOutline[prevIdx] && pNonOut >= 0) {
           b = Math.min(255, b + 1);
-        } else if (!thinOutline[prevIdx]) {
-          if (normalY[prevIdx] < -0.20) b = Math.min(255, b + 1);
-          if (!thinOutline[i] && pNonOut >= 0) {
-            const dL = pixL[i] - pixL[pNonOut];
-            const dA = pixA[i] - pixA[pNonOut];
-            const dB = pixB[i] - pixB[pNonOut];
-            if (Math.sqrt(0.18 * dL * dL + dA * dA + dB * dB) > 0.095) {
-              b = Math.min(255, b + 1);
-            }
+        } else if (!thinOutline[prevIdx] && normalY[prevIdx] < -0.20) {
+          b = Math.min(255, b + 1);
+        }
+        // Check Oklab jump against the last non-outline pixel even when crossing a 1px ink seam!
+        if (!thinOutline[i] && pNonOut >= 0) {
+          const dL = pixL[i] - pixL[pNonOut];
+          const dA = pixA[i] - pixA[pNonOut];
+          const dB = pixB[i] - pixB[pNonOut];
+          if (Math.sqrt(0.18 * dL * dL + dA * dA + dB * dB) > 0.095) {
+            b = Math.min(255, b + 1);
           }
         }
         curBarriers[x] = b;
@@ -158,6 +176,7 @@ export function computeIncidentVisibilityField(
 
     let tmpI = prevComp; prevComp = curComp; curComp = tmpI;
     let tmpU = prevAir; prevAir = curAir; curAir = tmpU;
+    tmpU = prevBlocked; prevBlocked = curBlocked; curBlocked = tmpU;
     if (includeDepthAndBarriers) {
       tmpU = prevDepth; prevDepth = curDepth; curDepth = tmpU;
       tmpU = prevHitTop; prevHitTop = curHitTop; curHitTop = tmpU;

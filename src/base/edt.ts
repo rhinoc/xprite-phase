@@ -5,14 +5,15 @@ import { hashU, positiveMod } from "./hash.js";
  * and bounded anisotropic seed cluster distance field.
  */
 
-const EDT_INF = 1e9;
+const EDT_INF = 1e15;
 const DEFAULT_SEED_DISTANCE = 99.0;
 
 /**
  * 1D squared distance transform along a line of length `n` using lower envelope of parabolas.
+ * Uses Float64 precision so large dimensions (up to 32768+) stay exact without sentinel capping.
  * Complexity: strictly O(n).
  */
-function edt1D(f: Float32Array, d: Float32Array, v: Int32Array, z: Float32Array, n: number): void {
+function edt1D(f: Float64Array, d: Float64Array, v: Int32Array, z: Float64Array, n: number): void {
   let k = 0;
   v[0] = 0;
   z[0] = -EDT_INF;
@@ -38,60 +39,90 @@ function edt1D(f: Float32Array, d: Float32Array, v: Int32Array, z: Float32Array,
 
 /**
  * Compute exact Euclidean distance from every pixel to the nearest pixel where `isSeed(index)` is true.
- * Runs in strictly linear O(W * H) time via separable 1D parabola envelope scans.
+ * Runs in strictly linear O(W * H) time via separable 1D parabola envelope scans, with optional
+ * periodic toroidal boundary wrapping for seamless tilemaps.
  */
 export function exactEuclideanDistanceTransform(
   width: number,
   height: number,
   isSeed: (index: number) => boolean,
+  toroidal = false,
 ): Float32Array {
   const count = width * height;
-  const grid = new Float32Array(count);
+  const gridSq = new Float64Array(count);
   let hasAnySeed = false;
 
   for (let i = 0; i < count; i++) {
     if (isSeed(i)) {
-      grid[i] = 0;
+      gridSq[i] = 0;
       hasAnySeed = true;
     } else {
-      grid[i] = EDT_INF;
+      gridSq[i] = EDT_INF;
     }
   }
+  const out = new Float32Array(count);
   if (!hasAnySeed) {
-    grid.fill(DEFAULT_SEED_DISTANCE);
-    return grid;
+    out.fill(DEFAULT_SEED_DISTANCE);
+    return out;
   }
 
   const maxDim = Math.max(width, height);
-  const f = new Float32Array(maxDim);
-  const d = new Float32Array(maxDim);
-  const v = new Int32Array(maxDim);
-  const z = new Float32Array(maxDim + 1);
+  const bufLen = toroidal ? maxDim * 3 : maxDim;
+  const f = new Float64Array(bufLen);
+  const d = new Float64Array(bufLen);
+  const v = new Int32Array(bufLen);
+  const z = new Float64Array(bufLen + 1);
 
   // Pass 1: Transform along columns (Y)
   for (let x = 0; x < width; x++) {
-    for (let y = 0; y < height; y++) {
-      f[y] = grid[y * width + x];
-    }
-    edt1D(f, d, v, z, height);
-    for (let y = 0; y < height; y++) {
-      grid[y * width + x] = d[y];
+    if (toroidal) {
+      for (let y = 0; y < height; y++) {
+        const val = gridSq[y * width + x];
+        f[y] = val;
+        f[y + height] = val;
+        f[y + height * 2] = val;
+      }
+      edt1D(f, d, v, z, height * 3);
+      for (let y = 0; y < height; y++) {
+        gridSq[y * width + x] = d[y + height];
+      }
+    } else {
+      for (let y = 0; y < height; y++) {
+        f[y] = gridSq[y * width + x];
+      }
+      edt1D(f, d, v, z, height);
+      for (let y = 0; y < height; y++) {
+        gridSq[y * width + x] = d[y];
+      }
     }
   }
 
   // Pass 2: Transform along rows (X) and take square root
   for (let y = 0; y < height; y++) {
     const rowOffset = y * width;
-    for (let x = 0; x < width; x++) {
-      f[x] = grid[rowOffset + x];
-    }
-    edt1D(f, d, v, z, width);
-    for (let x = 0; x < width; x++) {
-      grid[rowOffset + x] = Math.sqrt(d[x]);
+    if (toroidal) {
+      for (let x = 0; x < width; x++) {
+        const val = gridSq[rowOffset + x];
+        f[x] = val;
+        f[x + width] = val;
+        f[x + width * 2] = val;
+      }
+      edt1D(f, d, v, z, width * 3);
+      for (let x = 0; x < width; x++) {
+        out[rowOffset + x] = Math.sqrt(d[x + width]);
+      }
+    } else {
+      for (let x = 0; x < width; x++) {
+        f[x] = gridSq[rowOffset + x];
+      }
+      edt1D(f, d, v, z, width);
+      for (let x = 0; x < width; x++) {
+        out[rowOffset + x] = Math.sqrt(d[x]);
+      }
     }
   }
 
-  return grid;
+  return out;
 }
 
 /**

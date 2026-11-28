@@ -85,6 +85,7 @@ function splitByBackdropMask(
       role: LayerRole.Backdrop,
       zIndex: 0,
       visible: input.visible ?? true,
+      phaseMask: input.phaseMask,
       pixels: { width, height, data: backdropData },
     },
     {

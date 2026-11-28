@@ -141,6 +141,7 @@ export function evaluateCollidingParticles(
 
     if (kind === ParticleKind.Firefly) {
       if (i >= fireflyLimit) continue;
+      if (Number.isFinite(loopDuration) && time > loopDuration) continue;
       const fx = positiveMod(p.x0 + Math.sin(time * 0.9 + p.phase) * 18 + time * 5.5, width) | 0;
       const fy = positiveMod(p.defaultLandY + Math.cos(time * 1.2 + p.phase) * 12, height) | 0;
       const pulse = 0.55 + 0.45 * Math.sin(time * 3.5 + p.phase);
@@ -226,28 +227,42 @@ export function evaluateCollidingParticles(
 
       const a = time - t0;
       const activeFallT = Math.min(a, fallDuration);
-      const fx = positiveMod(
-        p.x0 + 53.0 * k + windDrift * 3.2 * activeFallT,
-        width,
-      );
-      const fy = -4.0 + rainSpeed * activeFallT;
-      const ix = fx | 0;
-      const iy = fy | 0;
+      const rainXAt = (t: number) =>
+        positiveMod(p.x0 + 53.0 * k + windDrift * 3.2 * t, width) | 0;
+      const curY = (-4.0 + rainSpeed * activeFallT) | 0;
+      if (curY < 0) continue;
+      const maxCheckY = Math.min(height - 1, curY);
+
+      // Scan fall trajectory from top down to find the FIRST eligible ledge hit and hold splash there
+      // (prevents a particle from splashing on row N and then continuing through the roof on row N+1!).
+      let ix = rainXAt(activeFallT);
+      let iy = curY;
+      let hitLedge = false;
+      if (layeredCoupling) {
+        for (let cy = 0; cy <= maxCheckY; cy++) {
+          const hitT = (cy + 4.0) / rainSpeed;
+          const hx = rainXAt(hitT);
+          const pIdx = cy * width + hx;
+          if (maxOccluderZ && maxOccluderZ[pIdx] > p.zLayer) continue;
+          for (let li = layers.length - 1; li >= 0; li--) {
+            const layer = layers[li];
+            if (!layer.visible || layer.zIndex > p.zLayer) continue;
+            if (layer.collisionLedge[pIdx] && coupling.layerIncidentOcclusion[li][pIdx] < 0.5) {
+              hitLedge = true;
+              ix = hx;
+              iy = cy;
+              if (a > hitT + splashHold) {
+                iy = -1; // splash finished for this cycle
+              }
+              break;
+            }
+          }
+          if (hitLedge) break;
+        }
+      }
       if (iy < 0 || iy >= height) continue;
       if (maxOccluderZ && maxOccluderZ[iy * width + ix] > p.zLayer) continue;
 
-      let hitLedge = false;
-      if (layeredCoupling && iy >= 3) {
-        const pIdx = iy * width + ix;
-        for (let li = layers.length - 1; li >= 0; li--) {
-          const layer = layers[li];
-          if (!layer.visible || layer.zIndex > p.zLayer) continue;
-          if (layer.collisionLedge[pIdx] && coupling.layerIncidentOcclusion[li][pIdx] < 0.5) {
-            hitLedge = true;
-            break;
-          }
-        }
-      }
       const landed = a > fallDuration || hitLedge;
       out.push({
         x: ix,
@@ -273,32 +288,46 @@ export function evaluateCollidingParticles(
 
     const a = time - t0;
     const activeFallT = Math.min(a, fallDuration);
-    const fx = positiveMod(
-      p.x0 +
-        37.0 * k +
-        p.sway * Math.sin(2.0 * Math.PI * p.frequency * activeFallT + p.phase) +
-        windDrift * activeFallT,
-      width,
-    );
-    const fy = -3.0 + p.speed * activeFallT;
-    const ix = fx | 0;
-    const iy = fy | 0;
-    if (iy < 0 || iy >= height) continue;
-    if (maxOccluderZ && maxOccluderZ[iy * width + ix] > p.zLayer) continue;
+    const snowXAt = (t: number) =>
+      positiveMod(
+        p.x0 +
+          37.0 * k +
+          p.sway * Math.sin(2.0 * Math.PI * p.frequency * t + p.phase) +
+          windDrift * t,
+        width,
+      ) | 0;
+    const curY = (-3.0 + p.speed * activeFallT) | 0;
+    if (curY < 0) continue;
+    const maxCheckY = Math.min(height - 1, curY);
 
-    // Check 2.5D ledge collision on layers at or below this particle's Z-plane (skipping occluded under-canopy ledges!)
+    // Find the FIRST eligible 2.5D ledge hit along the fall trajectory and rest there through REST_SECONDS
+    let ix = snowXAt(activeFallT);
+    let iy = curY;
     let hitLedge = false;
-    if (layeredCoupling && iy >= 3) {
-      const pIdx = iy * width + ix;
-      for (let li = layers.length - 1; li >= 0; li--) {
-        const layer = layers[li];
-        if (!layer.visible || layer.zIndex > p.zLayer) continue;
-        if (layer.collisionLedge[pIdx] && coupling.layerIncidentOcclusion[li][pIdx] < 0.5) {
-          hitLedge = true;
-          break;
+    if (layeredCoupling) {
+      for (let cy = 0; cy <= maxCheckY; cy++) {
+        const hitT = (cy + 3.0) / p.speed;
+        const hx = snowXAt(hitT);
+        const pIdx = cy * width + hx;
+        if (maxOccluderZ && maxOccluderZ[pIdx] > p.zLayer) continue;
+        for (let li = layers.length - 1; li >= 0; li--) {
+          const layer = layers[li];
+          if (!layer.visible || layer.zIndex > p.zLayer) continue;
+          if (layer.collisionLedge[pIdx] && coupling.layerIncidentOcclusion[li][pIdx] < 0.5) {
+            hitLedge = true;
+            ix = hx;
+            iy = cy;
+            if (a > hitT + REST_SECONDS) {
+              iy = -1; // rest finished for this cycle
+            }
+            break;
+          }
         }
+        if (hitLedge) break;
       }
     }
+    if (iy < 0 || iy >= height) continue;
+    if (maxOccluderZ && maxOccluderZ[iy * width + ix] > p.zLayer) continue;
 
     const landed = a > fallDuration || hitLedge;
     if (landed && k % 3 === 2) continue;

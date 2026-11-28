@@ -197,13 +197,15 @@ export function computeCrossLayerCoupling(
   const waterPropMask = new Uint8Array(count);
   const footprintStrength = new Float32Array(count);
 
-  // Resolve all terrain masks in strict ascending `zIndex` order so results are invariant to input array order!
+  // Resolve all terrain masks in strict ascending `zIndex` order (matching painter's order on ties!).
   const orderedVisible = layers
     .filter((l) => l.visible)
     .sort((a, b) => a.zIndex - b.zIndex);
   const topGroundZ = new Float64Array(count).fill(-Infinity);
+  const topGroundOrder = new Int32Array(count).fill(-1);
   const topGroundLayerIdx = new Int32Array(count).fill(-1);
   const topWaterZ = new Float64Array(count).fill(-Infinity);
+  const topWaterOrder = new Int32Array(count).fill(-1);
 
   for (let oi = 0; oi < orderedVisible.length; oi++) {
     const layer = orderedVisible[oi];
@@ -214,6 +216,7 @@ export function computeCrossLayerCoupling(
           groundMask[i] = 1;
           if (z >= topGroundZ[i]) {
             topGroundZ[i] = z;
+            topGroundOrder[i] = oi;
             topGroundLayerIdx[i] = oi;
           }
         }
@@ -223,13 +226,15 @@ export function computeCrossLayerCoupling(
       for (let i = 0; i < count; i++) {
         if (layer.foreground[i] && z >= topWaterZ[i]) {
           topWaterZ[i] = z;
+          topWaterOrder[i] = oi;
         }
       }
     }
   }
   for (let i = 0; i < count; i++) {
-    // Exposed water exists wherever a visible Water layer is NOT occluded by a strictly higher-Z Ground layer.
-    if (topWaterZ[i] > -Infinity && !(topGroundZ[i] > topWaterZ[i])) {
+    // Exposed water exists wherever the topmost Water layer is NOT visually covered by a higher-Z
+    // (or later equal-Z) Ground layer, matching `evaluateSceneFrame` Z compositing!
+    if (topWaterOrder[i] >= 0 && topWaterOrder[i] > topGroundOrder[i]) {
       waterMask[i] = 1;
     }
   }
@@ -254,13 +259,14 @@ export function computeCrossLayerCoupling(
   const mergedRawPath = new Uint8Array(count);
   let hasAnyPath = false;
 
-  for (const layer of orderedVisible) {
+  for (let oi = 0; oi < orderedVisible.length; oi++) {
+    const layer = orderedVisible[oi];
     if (layer.role === LayerRole.Path) {
       const pData = layer.pixels.data;
       for (let i = 0; i < count; i++) {
         if (!layer.foreground[i]) continue;
         // Over-water bridges/piers/stepping-stones (Path layer above Water layer) act as inner water obstacles
-        if (waterMask[i] && layer.zIndex > topWaterZ[i]) {
+        if (waterMask[i] && oi > topWaterOrder[i]) {
           waterPropMask[i] = 1;
         }
         // General cross-layer background deduplication (zero color hardcodes):
@@ -294,7 +300,8 @@ export function computeCrossLayerCoupling(
       }
     } else if (layer.role === LayerRole.WaterProp) {
       for (let i = 0; i < count; i++) {
-        if (layer.foreground[i]) {
+        // Only WaterProps at or above the topmost visible Water layer cut inner shorelines!
+        if (layer.foreground[i] && waterMask[i] && oi >= topWaterOrder[i]) {
           waterPropMask[i] = 1;
         }
       }
@@ -327,45 +334,57 @@ export function computeCrossLayerCoupling(
   }
 
   if (enabled) {
-    // Scale horizontal shelter ray direction and length continuously with `windStrength`
-    // (0 = strict calm vertical overhead shelter, 0.35 = full default wind shelter, zero discontinuity near 0!)
+    // Smoothly blend calm vertical overhead shelter (`windScale = 0`) into full windward shelter
+    // (`windScale = 1` at default `0.35`, extending gently up to `1.0` without any direction flip
+    // at 270 deg or discrete step-count jump!).
     const effW = Math.max(
       0,
       Math.min(1, Number.isFinite(windStrength) ? windStrength : DEFAULT_WIND_STRENGTH),
     );
     const windScale = Math.min(1, effW / DEFAULT_WIND_STRENGTH);
     const rad = windAngleDeg * RAD_PER_DEGREE;
-    const rawWx = windScale <= 1e-4 ? 0 : Math.cos(rad) * windScale;
-    const rawWy = windScale <= 1e-4 ? -1 : -Math.sin(rad) * windScale - (1 - windScale);
-    const rLen = Math.hypot(rawWx, rawWy) || 1;
-    const wx = rawWx / rLen;
-    const wy = rawWy / rLen;
+    const wx = Math.cos(rad);
+    const wy = -Math.sin(rad);
     const minDim = Math.min(width, height);
     const baseSteps = Math.max(6, Math.min(24, Math.round(minDim * 0.047)));
-    const raymarchSteps = Math.max(4, Math.round(baseSteps * (0.45 + 0.55 * windScale)));
+    const calmSteps = Math.max(4, Math.round(baseSteps * 0.45));
+    const windSteps = baseSteps;
     const shelterSmoothRadius = Math.max(2, Math.min(6, Math.round(minDim * 0.012)));
+
+    const traceDirShelter = (x: number, y: number, dx: number, dy: number, steps: number, baseSh: number): number => {
+      let sh = baseSh;
+      for (let step = 1; step <= steps; step++) {
+        let sx = symRound(x + dx * step);
+        let sy = symRound(y + dy * step);
+        if (toroidal) {
+          sx = positiveMod(sx, width);
+          sy = positiveMod(sy, height);
+        } else if (sx < 0 || sx >= width || sy < 0 || sy >= height) {
+          break;
+        }
+        const fs = footprintStrength[sy * width + sx];
+        if (fs > 0.15) {
+          const atten = 1.0 - step / (steps + 1);
+          sh = Math.max(sh, fs * atten * 0.9);
+        }
+      }
+      return sh;
+    };
 
     for (let y = 0; y < height; y++) {
       const row = y * width;
       for (let x = 0; x < width; x++) {
         const i = row + x;
-        let sh = footprintStrength[i] * 0.85;
-        for (let step = 1; step <= raymarchSteps; step++) {
-          let sx = symRound(x + wx * step);
-          let sy = symRound(y + wy * step);
-          if (toroidal) {
-            sx = positiveMod(sx, width);
-            sy = positiveMod(sy, height);
-          } else if (sx < 0 || sx >= width || sy < 0 || sy >= height) {
-            break;
-          }
-          const fs = footprintStrength[sy * width + sx];
-          if (fs > 0.15) {
-            const atten = 1.0 - step / (raymarchSteps + 1);
-            sh = Math.max(sh, fs * atten * 0.9);
-          }
+        const baseSh = footprintStrength[i] * 0.85;
+        if (windScale <= 1e-4) {
+          shelter[i] = traceDirShelter(x, y, 0, -1, calmSteps, baseSh);
+        } else if (windScale >= 1 - 1e-4) {
+          shelter[i] = traceDirShelter(x, y, wx, wy, windSteps, baseSh);
+        } else {
+          const calmSh = traceDirShelter(x, y, 0, -1, calmSteps, baseSh);
+          const windSh = traceDirShelter(x, y, wx, wy, windSteps, baseSh);
+          shelter[i] = calmSh * (1 - windScale) + windSh * windScale;
         }
-        shelter[i] = sh;
       }
     }
 
@@ -374,13 +393,23 @@ export function computeCrossLayerCoupling(
     contactAo = boxMeanSeparable(contactAo, width, height, Math.max(1, shelterSmoothRadius - 1), toroidal);
   }
 
-  // O(N) Meijster Exact Euclidean Distance Transform:
+  // O(N) Meijster Exact Euclidean Distance Transform (with periodic toroidal wrapping when enabled):
   // Separate main land-bank distance (`landShoreDist`) from inner rock/bridge-piling distance (`propShoreDist`)
   // so small rocks or bridge posts in the water nucleate a tight, realistic 2-5px collar rather than giant 35px radar circles!
-  const landShoreDist = exactEuclideanDistanceTransform(width, height, (i) => !waterMask[i]);
+  const landShoreDist = exactEuclideanDistanceTransform(
+    width,
+    height,
+    (i) => !waterMask[i],
+    toroidal,
+  );
   const hasWaterProps = enabled && waterPropMask.some((v) => v === 1);
   const propShoreDist = hasWaterProps
-    ? exactEuclideanDistanceTransform(width, height, (i) => waterPropMask[i] === 1)
+    ? exactEuclideanDistanceTransform(
+        width,
+        height,
+        (i) => waterPropMask[i] === 1,
+        toroidal,
+      )
     : null;
 
   const shoreDistance = new Float32Array(count);
@@ -420,12 +449,11 @@ export function computeCrossLayerCoupling(
         : SceneProjection.SideView;
   }
 
-  // Per-layer directional incident occlusion in strictly O(W * H) per target layer!
+  // Per-layer directional incident occlusion in strictly O(L * W * H) total (eliminating O(L^2) rescans!):
   // Solid physical occluders include ALL strictly higher-Z `Prop`, `Canopy`, `WaterProp`, and `Path` layers.
-  // - In `SideView`: exact O(N) Bresenham parallel-ray transport top-to-bottom along the unified incoming
-  //   gravity+wind direction `(slopeX, -1)` with zero arbitrary distance cutoff or fade-out!
-  // - In `TopDown`: direct overhead overlap (`higherMask[i] === 1`) + tight 6px local overhang umbra
-  //   on object layers (never casting unbounded vertical stripes across a 2D top-down ground map!).
+  // - In `SideView`: compute the transported highest-Z solid occluder depth map ONCE, then compare
+  //   `sideViewMaxOccluderZ[i] > targetLayer.zIndex` per receiver in O(1).
+  // - In `TopDown`: sweep descending Z groups, merging each occluder mask once into `higherMask`.
   const slopeX = resolveIncidentSnowSlope(windAngleDeg, windStrength);
   const isSolidOccluderRole = (role: LayerRole): boolean =>
     role === LayerRole.Prop ||
@@ -433,103 +461,6 @@ export function computeCrossLayerCoupling(
     role === LayerRole.WaterProp ||
     role === LayerRole.Path;
 
-  const layerIncidentOcclusion: Float32Array[] = layers.map((targetLayer) => {
-    const occ = new Float32Array(count);
-    if (!enabled || targetLayer.role === LayerRole.Backdrop) return occ;
-    const higherMask = new Uint8Array(count);
-    let hasHigher = false;
-    for (const other of layers) {
-      if (
-        !other.visible ||
-        other.zIndex <= targetLayer.zIndex ||
-        !isSolidOccluderRole(other.role)
-      ) {
-        continue;
-      }
-      for (let i = 0; i < count; i++) {
-        if (other.foreground[i]) {
-          higherMask[i] = 1;
-          hasHigher = true;
-        }
-      }
-    }
-    if (!hasHigher) return occ;
-
-    if (resolvedProjection === SceneProjection.SideView) {
-      // Exact O(W * H) Bresenham parallel-ray transport (zero per-pixel vertical raymarch loop!)
-      const blocked = new Uint8Array(count);
-      for (let x = 0; x < width; x++) {
-        blocked[x] = higherMask[x];
-      }
-      for (let y = 1; y < height; y++) {
-        const shift = symRound(slopeX * y) - symRound(slopeX * (y - 1));
-        const row = y * width;
-        const prevRow = (y - 1) * width;
-        for (let x = 0; x < width; x++) {
-          if (higherMask[row + x]) {
-            blocked[row + x] = 1;
-            continue;
-          }
-          let upX = x + shift;
-          if (toroidal) {
-            upX = positiveMod(upX, width);
-            blocked[row + x] = blocked[prevRow + upX];
-          } else if (upX >= 0 && upX < width) {
-            blocked[row + x] = blocked[prevRow + upX];
-          }
-        }
-      }
-      for (let i = 0; i < count; i++) {
-        if (targetLayer.foreground[i] && blocked[i]) {
-          occ[i] = 1.0;
-        }
-      }
-    } else {
-      // TopDown oblique projection: direct overhead overlap + bounded local overhang umbra (no map-spanning stripes)
-      const isFlatReceiver =
-        targetLayer.role === LayerRole.Ground || targetLayer.role === LayerRole.Path;
-      if (isFlatReceiver) {
-        for (let i = 0; i < count; i++) {
-          if (targetLayer.foreground[i] && higherMask[i]) {
-            occ[i] = 1.0;
-          }
-        }
-      } else {
-        // Bounded 6-row O(N) transport for immediate overhanging canopies/eaves directly above a Prop/WaterProp
-        const dist = new Uint8Array(count).fill(255);
-        for (let x = 0; x < width; x++) {
-          if (higherMask[x]) dist[x] = 0;
-        }
-        for (let y = 1; y < height; y++) {
-          const shift = symRound(slopeX * y) - symRound(slopeX * (y - 1));
-          const row = y * width;
-          const prevRow = (y - 1) * width;
-          for (let x = 0; x < width; x++) {
-            if (higherMask[row + x]) {
-              dist[row + x] = 0;
-              continue;
-            }
-            const upX = toroidal ? positiveMod(x + shift, width) : x + shift;
-            if (upX >= 0 && upX < width) {
-              const pd = dist[prevRow + upX];
-              if (pd < 6) dist[row + x] = pd + 1;
-            }
-          }
-        }
-        for (let i = 0; i < count; i++) {
-          if (!targetLayer.foreground[i]) continue;
-          const d = dist[i];
-          if (d === 0) occ[i] = 1.0;
-          else if (d <= 6) occ[i] = Math.max(0.25, 1.0 - d / 7.0);
-        }
-      }
-    }
-    return occ;
-  });
-
-  // Precompute cached O(W * H) SideView highest-Z solid occluder depth map along the incoming fall ray
-  // in-place using a single Float64Array (exact for negative, fractional, sparse, and large zIndex values;
-  // zero per-frame allocation during animated evaluation).
   let sideViewMaxOccluderZ: Float64Array | null = null;
   if (enabled && resolvedProjection === SceneProjection.SideView) {
     const maxZMap = new Float64Array(count).fill(-Infinity);
@@ -558,6 +489,102 @@ export function computeCrossLayerCoupling(
         }
       }
       sideViewMaxOccluderZ = maxZMap;
+    }
+  }
+
+  const layerIncidentOcclusion: Float32Array[] = layers.map(() => new Float32Array(count));
+  if (enabled) {
+    if (resolvedProjection === SceneProjection.SideView) {
+      if (sideViewMaxOccluderZ) {
+        for (let lIdx = 0; lIdx < layers.length; lIdx++) {
+          const targetLayer = layers[lIdx];
+          if (targetLayer.role === LayerRole.Backdrop) continue;
+          const occ = layerIncidentOcclusion[lIdx];
+          const targetZ = targetLayer.zIndex;
+          for (let i = 0; i < count; i++) {
+            if (targetLayer.foreground[i] && sideViewMaxOccluderZ[i] > targetZ) {
+              occ[i] = 1.0;
+            }
+          }
+        }
+      }
+    } else {
+      const indicesDesc = layers
+        .map((_, idx) => idx)
+        .sort((a, b) => layers[b].zIndex - layers[a].zIndex);
+      const higherMask = new Uint8Array(count);
+      let hasHigher = false;
+      const dist = new Uint8Array(count);
+      let distDirty = true;
+
+      for (let gi = 0; gi < indicesDesc.length; ) {
+        const groupZ = layers[indicesDesc[gi]].zIndex;
+        let gj = gi;
+        while (gj < indicesDesc.length && layers[indicesDesc[gj]].zIndex === groupZ) gj++;
+
+        if (hasHigher) {
+          for (let k = gi; k < gj; k++) {
+            const lIdx = indicesDesc[k];
+            const targetLayer = layers[lIdx];
+            if (targetLayer.role === LayerRole.Backdrop) continue;
+            const occ = layerIncidentOcclusion[lIdx];
+            const isFlatReceiver =
+              targetLayer.role === LayerRole.Ground || targetLayer.role === LayerRole.Path;
+            if (isFlatReceiver) {
+              for (let i = 0; i < count; i++) {
+                if (targetLayer.foreground[i] && higherMask[i]) occ[i] = 1.0;
+              }
+            } else {
+              if (distDirty) {
+                dist.fill(255);
+                for (let x = 0; x < width; x++) {
+                  if (higherMask[x]) dist[x] = 0;
+                }
+                for (let y = 1; y < height; y++) {
+                  const shift = symRound(slopeX * y) - symRound(slopeX * (y - 1));
+                  const row = y * width;
+                  const prevRow = (y - 1) * width;
+                  for (let x = 0; x < width; x++) {
+                    if (higherMask[row + x]) {
+                      dist[row + x] = 0;
+                      continue;
+                    }
+                    const upX = toroidal ? positiveMod(x + shift, width) : x + shift;
+                    if (upX >= 0 && upX < width) {
+                      const pd = dist[prevRow + upX];
+                      if (pd < 6) dist[row + x] = pd + 1;
+                    }
+                  }
+                }
+                distDirty = false;
+              }
+              for (let i = 0; i < count; i++) {
+                if (!targetLayer.foreground[i]) continue;
+                const d = dist[i];
+                if (d === 0) occ[i] = 1.0;
+                else if (d <= 6) occ[i] = Math.max(0.25, 1.0 - d / 7.0);
+              }
+            }
+          }
+        }
+
+        for (let k = gi; k < gj; k++) {
+          const other = layers[indicesDesc[k]];
+          if (!other.visible || !isSolidOccluderRole(other.role)) continue;
+          let added = false;
+          for (let i = 0; i < count; i++) {
+            if (other.foreground[i] && !higherMask[i]) {
+              higherMask[i] = 1;
+              added = true;
+            }
+          }
+          if (added) {
+            hasHigher = true;
+            distDirty = true;
+          }
+        }
+        gi = gj;
+      }
     }
   }
 

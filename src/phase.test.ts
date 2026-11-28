@@ -33,6 +33,7 @@ import {
 import { normalizeNormalMapOptions } from "@xprite/lighter";
 import { analyzePropTopology } from "./phase/prop-topology.js";
 import { analyzePropCanopySurfaceIntrinsic } from "./phase/prop-surface.js";
+import { analyzeGroundSurfaceIntrinsic } from "./phase/bake-ground.js";
 
 function createTestSprite(width: number, height: number): PixelBuffer {
   const data = new Uint8ClampedArray(width * height * 4);
@@ -1962,7 +1963,7 @@ describe("@xprite/phase causal counterfactuals, conservative entry points, and c
     expect(cliffRankSand / 400).toBeGreaterThan(flatRankSand / 400 + 25);
     expect(multiCliffFrame.data.length).toBe(mgW * mgH * 4);
 
-    // Case (b): flat dark soil (top half) directly above flat bright sand (bottom half) -> NO false cliff delay
+    // Case (b): flat dark soil (top half) directly above flat bright sand (bottom half) -> ZERO false cliff pixels!
     const flatBiomesData = new Uint8ClampedArray(mgW * mgH * 4);
     fillRect(flatBiomesData, 0, 0, mgW, 60, 112, 92, 76); // flat dark soil
     fillRect(flatBiomesData, 0, 60, mgW, mgH, 214, 188, 130); // flat bright sand
@@ -1970,16 +1971,15 @@ describe("@xprite/phase causal counterfactuals, conservative entry points, and c
       [{ id: "g", role: LayerRole.Ground, pixels: { width: mgW, height: mgH, data: flatBiomesData } }],
       { preset: PhasePresetId.WinterSnow },
     );
-    let soilBorderRank = 0;
-    let soilInteriorRank = 0;
-    for (let y = 46; y < 58; y++) {
-      for (let x = 20; x < 108; x++) soilBorderRank += flatBiomesBake.bakes[0].continuousRank[y * mgW + x];
+    const flatBiomesIntrinsic = analyzeGroundSurfaceIntrinsic(
+      flatBiomesBake.layers[0],
+      flatBiomesBake.coupling,
+    );
+    let falseCliffPx = 0;
+    for (let i = 0; i < mgW * mgH; i++) {
+      if (flatBiomesIntrinsic.isVerticalCliffFace[i]) falseCliffPx++;
     }
-    for (let y = 16; y < 28; y++) {
-      for (let x = 20; x < 108; x++) soilInteriorRank += flatBiomesBake.bakes[0].continuousRank[y * mgW + x];
-    }
-    // False cliff penalty would push border rank > +90 above interior; broad snowbank swell alone stays < 35
-    expect(Math.abs(soilBorderRank - soilInteriorRank) / (12 * 88)).toBeLessThan(35);
+    expect(falseCliffPx).toBe(0);
   });
 
   it("builds @xprite/lighter Cluster RAG for enclosed window rejection, framed lintels, hollow arches, and flat card guard", () => {
@@ -2083,5 +2083,179 @@ describe("@xprite/phase causal counterfactuals, conservative entry points, and c
       }
     }
     expect(deckFlagged).toBe(0);
+
+    // 4. Review regression checks:
+    //    (a) Closed ring interior hole must have 0 RAG sky exposure; framed dark wall plaque gets 0 snow
+    const ringData = new Uint8ClampedArray(w * h * 4);
+    fill(ringData, 10, 10, 61, 61, 130, 135, 145);
+    for (let y = 24; y <= 46; y++) {
+      for (let x = 22; x <= 49; x++) {
+        ringData[(y * w + x) * 4 + 3] = 0; // hollow interior hole
+      }
+    }
+    fill(ringData, 22, 47, 49, 58, 170, 120, 90); // distinct band directly under the enclosed hole
+    const ringGbuf = reconstructLayerGBuffer25D({
+      id: "ring",
+      role: LayerRole.Prop,
+      pixels: { width: w, height: h, data: ringData },
+    });
+    const ringTopo = analyzePropTopology(ringGbuf);
+    const holeBandCluster = ringGbuf.labels[50 * w + 35];
+    expect(holeBandCluster).toBeGreaterThanOrEqual(0);
+    expect(ringTopo.clusterRag.clusterTopSkyFrac[holeBandCluster]).toBe(0);
+
+    // Framed 1px dark border plaque inside dark wall -> 0 snow
+    const plaqueData = new Uint8ClampedArray(houseData);
+    fill(plaqueData, 29, 37, 42, 47, 24, 26, 36); // 1px dark frame around plaque
+    fill(plaqueData, 30, 38, 41, 40, 224, 214, 168); // 12x3 framed plaque
+    fill(plaqueData, 30, 41, 41, 46, 68, 76, 94); // restore wall below
+    const plaqueBake = bakeScenePhase(
+      [{ id: "plaque", role: LayerRole.Prop, pixels: { width: w, height: h, data: plaqueData } }],
+      { preset: PhasePresetId.WinterSnow },
+    );
+    let plaqueSnow = 0;
+    for (let y = 38; y <= 40; y++) {
+      for (let x = 30; x <= 41; x++) {
+        if (plaqueBake.bakes[0].stageMap[y * w + x] > 0) plaqueSnow++;
+      }
+    }
+    expect(plaqueSnow).toBe(0);
+
+    //    (b) Synchronized water is strictly independent of `propMode`, and omitted `groundMode` preserves Path extrusion
+    const waterOnly = new Uint8ClampedArray(32 * 32 * 4);
+    for (let i = 0; i < 32 * 32; i++) {
+      waterOnly[i * 4] = 48;
+      waterOnly[i * 4 + 1] = 112;
+      waterOnly[i * 4 + 2] = 172;
+      waterOnly[i * 4 + 3] = 255;
+    }
+    const syncBase = {
+      ...PHASE_PRESETS[PhasePresetId.GeodesicPetrify],
+      operators: {
+        ...PHASE_PRESETS[PhasePresetId.GeodesicPetrify].operators,
+        propMode: PropPhaseMode.TopBlanket,
+      },
+    };
+    const syncPyroProp = {
+      ...syncBase,
+      operators: {
+        ...syncBase.operators,
+        propMode: PropPhaseMode.UpwardPyrolysis,
+      },
+    };
+    const wfA = evaluateSceneFrame(
+      bakeScenePhase([{ id: "w", role: LayerRole.Water, pixels: { width: 32, height: 32, data: waterOnly } }], {
+        preset: syncBase,
+      }),
+      { stage: 2.4, frontProgress: 0.6, particles: false },
+    );
+    const wfB = evaluateSceneFrame(
+      bakeScenePhase([{ id: "w", role: LayerRole.Water, pixels: { width: 32, height: 32, data: waterOnly } }], {
+        preset: syncPyroProp,
+      }),
+      { stage: 2.4, frontProgress: 0.6, particles: false },
+    );
+    expect(Array.from(wfA.data)).toEqual(Array.from(wfB.data));
+
+    //    (c) WaterProp below Water Z does NOT cut inner shore; toroidal EDT wraps across seam; 32768-wide EDT stays exact
+    const wpData = new Uint8ClampedArray(32 * 32 * 4);
+    for (let y = 14; y <= 18; y++) {
+      for (let x = 14; x <= 18; x++) {
+        const at = (y * 32 + x) * 4;
+        wpData[at] = 120;
+        wpData[at + 1] = 120;
+        wpData[at + 2] = 120;
+        wpData[at + 3] = 255;
+      }
+    }
+    const belowWaterCoupling = bakeScenePhase(
+      [
+        { id: "wp", role: LayerRole.WaterProp, zIndex: 0, pixels: { width: 32, height: 32, data: wpData } },
+        { id: "water", role: LayerRole.Water, zIndex: 10, pixels: { width: 32, height: 32, data: waterOnly } },
+      ],
+      { preset: PhasePresetId.WinterSnow },
+    ).coupling;
+    expect(belowWaterCoupling.shoreDistance[16 * 32 + 19]).toBeGreaterThan(10);
+
+    const toroEdt = exactEuclideanDistanceTransform(16, 3, (idx) => idx === 16, true);
+    expect(toroEdt[16 + 15]).toBeCloseTo(1, 4);
+    const wideEdt = exactEuclideanDistanceTransform(32768, 1, (idx) => idx === 0, false);
+    expect(wideEdt[32767]).toBeCloseTo(32767, 1);
+
+    //    (d) Auto pseudo-layering preserves `phaseMask` on the split backdrop layer
+    const autoData = new Uint8ClampedArray(32 * 32 * 4);
+    for (let i = 0; i < 32 * 32; i++) {
+      autoData[i * 4] = 236;
+      autoData[i * 4 + 1] = 230;
+      autoData[i * 4 + 2] = 206;
+      autoData[i * 4 + 3] = 255;
+    }
+    for (let y = 12; y < 20; y++) {
+      for (let x = 12; x < 20; x++) {
+        const at = (y * 32 + x) * 4;
+        autoData[at] = 110;
+        autoData[at + 1] = 115;
+        autoData[at + 2] = 124;
+      }
+    }
+    const zeroMask = new Uint8Array(32 * 32);
+    const autoFrame = evaluateSceneFrame(
+      bakeScenePhase(
+        [{ id: "auto", role: LayerRole.Auto, phaseMask: zeroMask, pixels: { width: 32, height: 32, data: autoData } }],
+        { preset: PhasePresetId.WinterSnow },
+      ),
+      { stage: 4, frontProgress: 1, particles: false },
+    );
+    expect(autoFrame.data[0]).toBe(236);
+    expect(autoFrame.data[1]).toBe(230);
+    expect(autoFrame.data[2]).toBe(206);
+
+    //    (e) Smooth shelter across 270 deg windStrength 0.174 -> 0.176 (zero direction flip!)
+    const g64 = new Uint8ClampedArray(64 * 64 * 4);
+    const p64 = new Uint8ClampedArray(64 * 64 * 4);
+    for (let i = 0; i < 64 * 64; i++) {
+      g64[i * 4] = 90;
+      g64[i * 4 + 1] = 140;
+      g64[i * 4 + 2] = 75;
+      g64[i * 4 + 3] = 255;
+    }
+    for (let y = 24; y < 40; y++) {
+      for (let x = 28; x < 36; x++) {
+        const at = (y * 64 + x) * 4;
+        p64[at] = 120;
+        p64[at + 1] = 120;
+        p64[at + 2] = 130;
+        p64[at + 3] = 255;
+      }
+    }
+    const sh270a = bakeScenePhase(
+      [
+        { id: "g", role: LayerRole.Ground, zIndex: 0, pixels: { width: 64, height: 64, data: g64 } },
+        { id: "p", role: LayerRole.Prop, zIndex: 1, pixels: { width: 64, height: 64, data: p64 } },
+      ],
+      { windAngle: 270, windStrength: 0.174 },
+    ).coupling.shelter;
+    const sh270b = bakeScenePhase(
+      [
+        { id: "g", role: LayerRole.Ground, zIndex: 0, pixels: { width: 64, height: 64, data: g64 } },
+        { id: "p", role: LayerRole.Prop, zIndex: 1, pixels: { width: 64, height: 64, data: p64 } },
+      ],
+      { windAngle: 270, windStrength: 0.176 },
+    ).coupling.shelter;
+    let maxFlip270 = 0;
+    for (let i = 0; i < 64 * 64; i++) {
+      const d = Math.abs(sh270a[i] - sh270b[i]);
+      if (d > maxFlip270) maxFlip270 = d;
+    }
+    expect(maxFlip270).toBeLessThan(0.02);
+
+    //    (f) Firefly stops after finite loopDuration
+    const ffBake = bakeScenePhase(
+      [{ id: "g", role: LayerRole.Ground, pixels: { width: 32, height: 32, data: waterOnly } }],
+      { preset: PhasePresetId.CavityMoss },
+    );
+    const ffPool = createParticlePool(32, 32, 0);
+    const ffAfterLoop = evaluateCollidingParticles(ffPool, ffBake, 1.5, 1.0);
+    expect(ffAfterLoop.length).toBe(0);
   });
 });

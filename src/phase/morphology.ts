@@ -154,14 +154,14 @@ export function computeExteriorMorphology(
           if (!capBelow || (!capBelowLeft && !capBelowRight)) continue;
 
           const baseRank = continuousRank[belowIdx] > 0 ? continuousRank[belowIdx] : 140;
-          const liftedRank = Math.max(24, Math.min(242, baseRank + 18));
+          const liftedRank = Math.max(24, Math.min(252, Math.max(baseRank, baseRank + 18)));
           const liftedStage = rankToStage(liftedRank);
           stageMap[i] = liftedStage;
           toneMap[i] = 4;
           continuousRank[i] = liftedRank;
           extrudeKind[aboveIdx] = ExtrudeKind.LiftedOutline;
           extrudeStage[aboveIdx] = liftedStage;
-          extrudeRank[aboveIdx] = Math.min(246, liftedRank + 6);
+          extrudeRank[aboveIdx] = Math.min(254, Math.max(liftedRank, liftedRank + 6));
         } else if (stageMap[i] > 0 && (normalY[i] >= 0.24 || isElevatedPathRole)) {
           const leftActive =
             x > 1 &&
@@ -177,7 +177,8 @@ export function computeExteriorMorphology(
             (!phaseMask || phaseMask[i + 1]);
           const belowSnow = foreground[i + width] && stageMap[i + width] > 0;
           if (leftActive && rightActive && belowSnow) {
-            const capRank = Math.max(48, Math.min(246, (continuousRank[i] || 120) + 14));
+            const supportRank = continuousRank[i] || 120;
+            const capRank = Math.min(254, Math.max(supportRank, Math.max(48, supportRank + 14)));
             extrudeKind[aboveIdx] = ExtrudeKind.ExtrudedCap;
             extrudeStage[aboveIdx] = rankToStage(capRank);
             extrudeRank[aboveIdx] = capRank;
@@ -194,7 +195,8 @@ export function computeExteriorMorphology(
         const i = row + x;
         if (!foreground[i] || foreground[i - width] || stageMap[i] === 0 || thinOutline[i] !== 1) continue;
         if (isElevatedPathRole && !elevatedPathMask![i]) continue;
-        const sideRank = Math.min(248, (continuousRank[i] || 165) + 8);
+        const baseLifted = continuousRank[i] || 165;
+        const sideRank = Math.min(254, Math.max(baseLifted, baseLifted + 8));
         for (const nb of [i - 1, i + 1, i - width]) {
           if (!foreground[nb] && allowDest(nb) && extrudeKind[nb] === ExtrudeKind.None) {
             extrudeKind[nb] = ExtrudeKind.LiftedOutline;
@@ -231,22 +233,25 @@ export function computeExteriorMorphology(
           }
         }
         if (hasDepositAbove && x % 3 === 0 && hashU(x, y, salt + 107) < prob) {
-          const baseRank = Math.max(72, Math.min(200, supportRank || 110));
+          const baseRank = Math.max(supportRank, Math.max(72, Math.min(220, supportRank || 110)));
           const length = 1 + Math.floor(hashU(x, y, salt + 109) * 3);
+          let rootEmitted = false;
           for (let dy = 1; dy <= length; dy++) {
             const ty = y + dy;
             if (ty >= height || foreground[ty * width + x]) break;
             const ti = ty * width + x;
             if (!allowDest(ti)) break;
             if (extrudeKind[ti] === ExtrudeKind.None) {
-              const dripRank = Math.min(248, baseRank + dy * 18);
+              const dripRank = Math.min(254, Math.max(baseRank, baseRank + dy * 18));
               extrudeKind[ti] = ExtrudeKind.OverhangFilament;
               extrudeStage[ti] = rankToStage(dripRank);
               extrudeRank[ti] = dripRank;
               extrudeTone[ti] = dy === length ? 4 : 3;
+              if (dy === 1) rootEmitted = true;
             }
           }
           if (
+            rootEmitted &&
             enableTaperedDrips &&
             length >= 2 &&
             foreground[i + 1] &&
@@ -254,7 +259,7 @@ export function computeExteriorMorphology(
           ) {
             const rootSideIdx = (y + 1) * width + (x + 1);
             if (allowDest(rootSideIdx) && extrudeKind[rootSideIdx] === ExtrudeKind.None) {
-              const sideRank = Math.min(248, baseRank + 28);
+              const sideRank = Math.min(254, Math.max(baseRank, baseRank + 28));
               extrudeKind[rootSideIdx] = ExtrudeKind.OverhangFilament;
               extrudeStage[rootSideIdx] = rankToStage(sideRank);
               extrudeRank[rootSideIdx] = sideRank;

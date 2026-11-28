@@ -388,6 +388,8 @@ export interface LayerPhaseBake {
   /** Continuous arrival rank in [0..255] for smooth exterior growth (inherited from supporting interior pixel). */
   readonly extrudeRank: Uint8Array;
   readonly extrudeTone: Uint8Array;
+  /** 1 for pixels belonging to elevated Path components (bridges/docks spanning non-ground void, incl. shoreline abutments). */
+  readonly elevatedPathMask?: Uint8Array;
   /**
    * Compact single-texture RGBA8 export for game engine shaders (Godot / Unity / WebGL):
    * R = continuousRank (0..255), G = toneIndex (0..4), B = PhaseMapFlag bits | stage, A = 255 or crack progression (200..250).

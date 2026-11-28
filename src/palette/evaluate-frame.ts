@@ -64,17 +64,32 @@ function getOrCreateFrameResources(
       quantCool,
       preset.torchColor,
     );
+    // In foliar-senescence presets (e.g. AutumnGolden), `baseOklabShift` drives strong seasonal
+    // vegetation/grass yellowing on Ground/Canopy; non-foliar Prop layers (buildings, props,
+    // characters) should only receive subtle ambient daylight warmth rather than turning golden.
+    const isFoliarSenescence =
+      preset.operators?.propMode === PropPhaseMode.FoliarSenescence;
+    const propAmbientLut = isFoliarSenescence
+      ? createOklabPaletteLut(
+          layers,
+          preset.baseOklabShift,
+          quantCool * 0.16,
+          preset.torchColor,
+        )
+      : lut;
     const gradedLayers = layers.map((layer) => {
       const arr = new Int32Array(count);
       const d = layer.pixels.data;
       const fg = layer.foreground;
       const pm = layer.phaseMask;
       const applyAo =
-        layeredCoupling && layer.role === LayerRole.Ground && hasAnyPhase;
+        layeredCoupling && layer.role === LayerRole.Ground && hasAnyPhase && quantCool > 0;
       // Declaratively preserve liquid turquoise water color on Water layers when `preserveWaterBaseHue` is enabled
       const skipBaseHueShift =
         layer.role === LayerRole.Water &&
         Boolean(preset.operators?.preserveWaterBaseHue);
+      const layerLut =
+        isFoliarSenescence && layer.role === LayerRole.Prop ? propAmbientLut : lut;
       const contactAo = coupling.contactAo;
       for (let i = 0; i < count; i++) {
         if (!fg[i]) continue;
@@ -86,9 +101,9 @@ function getOrCreateFrameResources(
         let packed =
           !hasAnyPhase || !preservePalette || skipBaseHueShift || maskedOut
             ? (r << 16) | (g << 8) | b
-            : lut.gradeBase(r, g, b);
+            : layerLut.gradeBase(r, g, b);
         if (applyAo && !maskedOut && contactAo[i] > 0) {
-          const ao = 1.0 - contactAo[i] * 0.55;
+          const ao = 1.0 - contactAo[i] * 0.55 * quantCool;
           const ar = Math.round(((packed >>> 16) & UINT8_MAX) * ao);
           const ag = Math.round(((packed >>> 8) & UINT8_MAX) * ao);
           const ab = Math.round((packed & UINT8_MAX) * ao);
@@ -257,7 +272,7 @@ export function evaluateSceneFrame(
     const isElevatedPath =
       Boolean(ops.erodeElevatedPaths) &&
       layer.role === LayerRole.Path &&
-      coupling.groundMask[idx] === 0;
+      (bake.elevatedPathMask ? bake.elevatedPathMask[idx] === 1 : coupling.groundMask[idx] === 0);
     const isDissolvableLayer =
       (!isGroundOrPath && layer.role !== LayerRole.Water && layer.role !== LayerRole.Backdrop) ||
       isElevatedPath;
@@ -569,21 +584,29 @@ export function evaluateSceneFrame(
         ]);
       }
     } else if (inPhaseMask && st > 0 && bake.continuousRank[idx] < UINT8_MAX && effectiveAccum > 0.001) {
-      const isPyrolysisMode = isGroundOrPath
+      const isSyncWater = layer.role === LayerRole.Water && isSynchronizedWavefront;
+      const isGroundOrSyncWater = isGroundOrPath || isSyncWater;
+      const isPyrolysisMode = isGroundOrSyncWater
         ? groundMode === GroundPhaseMode.PyrolysisWavefront
         : propMode === PropPhaseMode.UpwardPyrolysis;
-      const isPetrifyMode = isGroundOrPath
+      const isPetrifyMode = isGroundOrSyncWater
         ? groundMode === GroundPhaseMode.GeodesicWavefront
         : propMode === PropPhaseMode.UpwardPetrify;
       const isCryoMode = isGroundOrPath
         ? groundMode === GroundPhaseMode.CryoBlanket
-        : propMode === PropPhaseMode.TopBlanket;
+        : isSyncWater
+          ? false
+          : propMode === PropPhaseMode.TopBlanket;
       const isWetFilmMode = isGroundOrPath
         ? groundMode === GroundPhaseMode.PorousWetFilm
-        : propMode === PropPhaseMode.FresnelWetSheen;
+        : isSyncWater
+          ? false
+          : propMode === PropPhaseMode.FresnelWetSheen;
       const isMossMode = isGroundOrPath
         ? groundMode === GroundPhaseMode.BryophyteCarpet
-        : propMode === PropPhaseMode.EpiphyticMoss;
+        : isSyncWater
+          ? false
+          : propMode === PropPhaseMode.EpiphyticMoss;
 
       // Keep crisp hard pixel-art pillow contours on 2.5D Props/Canopies in CryoBlanket (zero 4x4 checkerboard
       // dither noise on small roof edges), while preserving soft powdery hoarfrost transitions on Ground/Path.
@@ -634,16 +657,23 @@ export function evaluateSceneFrame(
 
         let col = isAdvancingRim
           ? preset.rimColor
-          : groundMode === GroundPhaseMode.TephraCaldera &&
+          : isGroundOrPath &&
+              groundMode === GroundPhaseMode.TephraCaldera &&
               toneIdx === 4 &&
               bake.continuousRank[idx] <= 22
             ? preset.rimColor // White-hot yellow magma core inside Tone-4 molten orange fissure!
             : preset.overlayRamp[toneIdx];
 
-        // Thin-to-thick powdery snow buildup on Ground/Path (`delta in [0, 0.085)`):
+        // Thin-to-thick powdery snow buildup on Ground/Path (`delta in [0, 0.085)` during transition):
         // gently blends early snow dusting over the underlying turf/stone so light snowfall reads as
-        // natural frost-thickening rather than stark opaque cutouts, reaching 100% opaque snow pillow at >= 0.085.
-        if (isCryoMode && isGroundOrPath && !isAdvancingRim && delta < 0.085) {
+        // natural frost-thickening rather than stark opaque cutouts, converging to 100% pure on-ramp snow at full winter!
+        if (
+          isCryoMode &&
+          isGroundOrPath &&
+          !isAdvancingRim &&
+          effectiveAccum < 0.96 &&
+          delta < 0.085
+        ) {
           const curR = (packed >>> 16) & UINT8_MAX;
           const curG = (packed >>> 8) & UINT8_MAX;
           const curB = packed & UINT8_MAX;
@@ -796,7 +826,11 @@ export function evaluateSceneFrame(
         }
 
         packed = packRgb(col);
-        if (isCryoMode || isMossMode || groundMode === GroundPhaseMode.AeolianSand) {
+        if (
+          isCryoMode ||
+          isMossMode ||
+          (isGroundOrPath && groundMode === GroundPhaseMode.AeolianSand)
+        ) {
           overlayNormalKind = 1;
         }
       } else if (
@@ -896,6 +930,22 @@ export function evaluateSceneFrame(
     }
   }
 
+  const blendParticleStraightAlpha = (pIdx: number, color: Rgba, alpha: number): void => {
+    const pAt = pIdx * 4;
+    const da = outData[pAt + 3] / 255;
+    const outA = alpha + da * (1 - alpha);
+    if (outA <= 0) return;
+    const inv = 1 / outA;
+    const r = Math.round((color[0] * alpha + outData[pAt] * da * (1 - alpha)) * inv);
+    const g = Math.round((color[1] * alpha + outData[pAt + 1] * da * (1 - alpha)) * inv);
+    const b = Math.round((color[2] * alpha + outData[pAt + 2] * da * (1 - alpha)) * inv);
+    outData[pAt] = r;
+    outData[pAt + 1] = g;
+    outData[pAt + 2] = b;
+    outData[pAt + 3] = Math.round(outA * 255);
+    compPackedRgb[pIdx] = (r << 16) | (g << 8) | b;
+  };
+
   const drawParticle = (pt: EvaluatedParticle): void => {
     if (preset.particleKind === ParticleKind.Rain) {
       if (pt.size === 2) {
@@ -908,17 +958,7 @@ export function evaluateSceneFrame(
           const px = Math.round(pt.x + rainTiltX * s);
           const py = pt.y - s;
           if (px >= 0 && px < width && py >= 0 && py < height) {
-            const pIdx = py * width + px;
-            const pAt = pIdx * 4;
-            const alpha = 0.52 - s * 0.08;
-            const r = Math.round(outData[pAt] * (1 - alpha) + pt.color[0] * alpha);
-            const g = Math.round(outData[pAt + 1] * (1 - alpha) + pt.color[1] * alpha);
-            const b = Math.round(outData[pAt + 2] * (1 - alpha) + pt.color[2] * alpha);
-            outData[pAt] = r;
-            outData[pAt + 1] = g;
-            outData[pAt + 2] = b;
-            outData[pAt + 3] = 255;
-            compPackedRgb[pIdx] = (r << 16) | (g << 8) | b;
+            blendParticleStraightAlpha(py * width + px, pt.color, 0.52 - s * 0.08);
           }
         }
       } else {
@@ -932,17 +972,7 @@ export function evaluateSceneFrame(
           const px = pt.x + ox;
           const py = pt.y + oy;
           if (px >= 0 && px < width && py >= 0 && py < height) {
-            const pIdx = py * width + px;
-            const pAt = pIdx * 4;
-            const alpha = oy === 0 ? 0.65 : 0.45;
-            const r = Math.round(outData[pAt] * (1 - alpha) + pt.color[0] * alpha);
-            const g = Math.round(outData[pAt + 1] * (1 - alpha) + pt.color[1] * alpha);
-            const b = Math.round(outData[pAt + 2] * (1 - alpha) + pt.color[2] * alpha);
-            outData[pAt] = r;
-            outData[pAt + 1] = g;
-            outData[pAt + 2] = b;
-            outData[pAt + 3] = 255;
-            compPackedRgb[pIdx] = (r << 16) | (g << 8) | b;
+            blendParticleStraightAlpha(py * width + px, pt.color, oy === 0 ? 0.65 : 0.45);
           }
         }
       }

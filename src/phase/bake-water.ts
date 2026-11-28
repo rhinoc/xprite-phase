@@ -66,14 +66,30 @@ export function bakeWaterLayer(
         const cellX = ((x + (cellY & 1) * 2) / 3) | 0;
         const cellH = hashU(cellX, cellY, 311 + salt);
         const pixH = hashU(x, y, 337 + salt);
-        // Floating petals/leaves hug the calm shoreline (shoreD < 8) and form gentle wind-driven ribbons
-        const ribbon = 0.5 + 0.5 * Math.sin(x * 0.14 - y * 0.22 + jitter5[i] * 1.6);
-        const shoreBoost = Math.max(0, 1.0 - shoreD / 9.5) * 0.42;
-        const density = 0.08 + shoreBoost + 0.16 * ribbon;
-        if (cellH > density || pixH > 0.76) {
+        // Wind-aligned gentle eddy ribbons (strictly windAngle-invariant when effWind === 0!)
+        // Keep open mid-pond water calm and sparse (~2-4%) while calm shoreline pockets & tree shadows
+        // gather modest floating clusters (~12-18%), balanced with surrounding grass litter density.
+        const sx =
+          effWind > 0.01
+            ? x * (1.0 - 0.35 * effWind * Math.abs(wx)) - y * (0.25 * effWind * wx * wy)
+            : x;
+        const sy =
+          effWind > 0.01
+            ? y * (1.0 - 0.35 * effWind * Math.abs(wy)) + x * (0.25 * effWind * wx * wy)
+            : y;
+        const eddy = smoothValueNoise2D(
+          sx / (20.0 * sceneScale),
+          sy / (16.0 * sceneScale),
+          317 + salt,
+        );
+        const shorePocket = Math.max(0, 1.0 - shoreD / 6.5);
+        const shelterBoost = Math.min(1.0, coupling.shelter[i] * 1.2) * 0.08;
+        const density =
+          0.012 + shorePocket * shorePocket * 0.13 + Math.max(0, eddy - 0.42) * 0.065 + shelterBoost;
+        if (cellH > density || pixH > 0.68) {
           continue;
         }
-        const d = Math.max(0.2, (cellH / Math.max(0.08, density)) * maxD * 0.92);
+        const d = Math.max(0.2, (cellH / Math.max(0.04, density)) * maxD * 0.92);
         eligibleMask[i] = 1;
         scoreMap[i] = d;
         continuousRank[i] = Math.max(1, Math.min(240, Math.round((d / maxD) * 240)));

@@ -375,8 +375,9 @@ export function createScenePhaseBaker(
             continuousRank,
             toneMap,
             salt,
+            windStrength,
           );
-          const gMode = preset.operators?.groundMode;
+          const gMode = preset.operators?.groundMode ?? GroundPhaseMode.CryoBlanket;
           if (
             layeredCoupling &&
             morphology &&
@@ -401,12 +402,12 @@ export function createScenePhaseBaker(
             morphology &&
             (gMode === GroundPhaseMode.CryoBlanket || gMode === GroundPhaseMode.BryophyteCarpet)
           ) {
-            const elevatedPathMask = new Uint8Array(count);
+            const elevatedPathMask = groundIntrinsics[lIdx]!.elevatedPathMask;
             let anyElevated = false;
             for (let i = 0; i < count; i++) {
-              if (layer.foreground[i] && coupling.groundMask[i] === 0) {
-                elevatedPathMask[i] = 1;
+              if (elevatedPathMask[i] === 1) {
                 anyElevated = true;
+                break;
               }
             }
             if (anyElevated) {
@@ -556,6 +557,8 @@ export function createScenePhaseBaker(
           extrudeStage,
           extrudeRank,
           extrudeTone,
+          elevatedPathMask:
+            layer.role === LayerRole.Path ? groundIntrinsics[lIdx]?.elevatedPathMask : undefined,
           phaseMapTexture,
         };
       });

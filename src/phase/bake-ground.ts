@@ -18,14 +18,16 @@ const RAD_PER_DEGREE = Math.PI / 180;
 
 export interface GroundSurfaceIntrinsic {
   readonly isVerticalCliffFace: Uint8Array;
-  readonly cliffTopDist: Uint8Array;
-  readonly cliffBotDist: Uint8Array;
+  readonly cliffTopDist: Uint16Array;
+  readonly cliffBotDist: Uint16Array;
   readonly distToWater: Float32Array;
+  readonly elevatedPathMask: Uint8Array;
 }
 
 /**
  * Precompute the 2.5D south-facing cliff facade mask, vertical cliff-top / cliff-foot distances,
- * and exact Euclidean distance from land pixels to the nearest water pixel.
+ * exact Euclidean distance from land pixels to the nearest water pixel, and component-level
+ * elevated Path mask (bridges/docks spanning non-ground void, including their shoreline abutments).
  */
 export function analyzeGroundSurfaceIntrinsic(
   layer: LayerGBuffer25D,
@@ -34,8 +36,9 @@ export function analyzeGroundSurfaceIntrinsic(
   const { width, height, foreground, paintedLightSignal, pixL, pixA, pixB } = layer;
   const count = width * height;
   const isVerticalCliffFace = new Uint8Array(count);
-  const cliffTopDist = new Uint8Array(count);
-  const cliffBotDist = new Uint8Array(count);
+  const cliffTopDist = new Uint16Array(count);
+  const cliffBotDist = new Uint16Array(count);
+  const elevatedPathMask = new Uint8Array(count);
   let hasAnyWater = false;
   for (let i = 0; i < count; i++) {
     if (coupling.waterMask[i]) {
@@ -47,8 +50,50 @@ export function analyzeGroundSurfaceIntrinsic(
     ? exactEuclideanDistanceTransform(width, height, (i) => coupling.waterMask[i] === 1)
     : new Float32Array(count).fill(999);
 
+  if (layer.role === LayerRole.Path) {
+    // Classify elevated structures (bridges, docks, catwalks) per 8-connected component rather than
+    // per-pixel `groundMask === 0` so bridge abutments & posts resting on the shoreline keep consistent
+    // structural outlines, snow caps, and erosion instead of splitting at a vertical shoreline seam.
+    const visited = new Uint8Array(count);
+    const queue = new Int32Array(count);
+    for (let start = 0; start < count; start++) {
+      if (!foreground[start] || visited[start]) continue;
+      let head = 0;
+      let tail = 0;
+      let overVoid = 0;
+      visited[start] = 1;
+      queue[tail++] = start;
+      while (head < tail) {
+        const cur = queue[head++];
+        if (coupling.groundMask[cur] === 0) overVoid++;
+        const cx = cur % width;
+        const cy = (cur / width) | 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= height) continue;
+          const nRow = ny * width;
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = cx + dx;
+            if (nx < 0 || nx >= width) continue;
+            const ni = nRow + nx;
+            if (foreground[ni] && !visited[ni]) {
+              visited[ni] = 1;
+              queue[tail++] = ni;
+            }
+          }
+        }
+      }
+      if (overVoid > 0 && overVoid / tail >= 0.30) {
+        for (let qi = 0; qi < tail; qi++) {
+          elevatedPathMask[queue[qi]] = 1;
+        }
+      }
+    }
+  }
+
   if (layer.role !== LayerRole.Ground) {
-    return { isVerticalCliffFace, cliffTopDist, cliffBotDist, distToWater };
+    return { isVerticalCliffFace, cliffTopDist, cliffBotDist, distToWater, elevatedPathMask };
   }
 
   const BINS = 8;
@@ -212,7 +257,7 @@ export function analyzeGroundSurfaceIntrinsic(
     const row = y * width;
     for (let x = 3; x < width - 3; x++) {
       const i = row + x;
-      if (isVerticalCliffFace[i]) continue;
+      if (!foreground[i] || isVerticalCliffFace[i]) continue;
       let leftIdx = -1;
       let rightIdx = -1;
       for (let d = 1; d <= 3; d++) {
@@ -267,7 +312,7 @@ export function analyzeGroundSurfaceIntrinsic(
     }
   }
 
-  return { isVerticalCliffFace, cliffTopDist, cliffBotDist, distToWater };
+  return { isVerticalCliffFace, cliffTopDist, cliffBotDist, distToWater, elevatedPathMask };
 }
 
 /**
@@ -294,6 +339,7 @@ export function bakeGroundOrPathLayer(
   continuousRank: Uint8Array,
   toneMap: Uint8Array,
   salt: number,
+  windStrength = 0.35,
 ): void {
   const {
     width,
@@ -853,7 +899,7 @@ export function bakeGroundOrPathLayer(
       // Elevated walkway / bridge (`LayerRole.Path` with no underlying Ground — identical over water vs dry empty gully!):
       // preserve crisp dark structural ink outlines & plank gaps, pile thick bright snow pillows on rails/edges,
       // and keep trodden center planks sculpted with 3D snow-drift volume instead of flat recoloring!
-      const isElevatedPath = layer.role === LayerRole.Path && coupling.groundMask[i] === 0;
+      const isElevatedPath = layer.role === LayerRole.Path && intrinsic.elevatedPathMask[i] === 1;
       const isStructuralPathOutline =
         isElevatedPath &&
         luminanceRange >= 0.12 &&
@@ -905,20 +951,30 @@ export function bakeGroundOrPathLayer(
         roadShoulderAnchor +
         elevatedEdgeWeight * 0.18;
 
-      // Broad, sweeping landscape snowdrifts (64-90px wind-elongated bands, zero 12px vitiligo blobs!)
-      const alongWind = x * wx + y * wy;
-      const crossWind = -x * wy + y * wx;
-      const broadWindBank = smoothValueNoise2D(
-        alongWind / (86 * sceneScale),
-        crossWind / (46 * sceneScale),
-        91 + salt,
+      // Broad, sweeping landscape snowdrifts (64-90px wind-elongated bands, zero 12px vitiligo blobs!).
+      // Aligns strictly with documented wind vector (135 deg = NW -> SE: `(cos(rad), -sin(rad))`) and
+      // scales wind-directional anisotropy continuously from `0` (isotropic calm) to `1` (`windStrength >= 0.35`).
+      const windDirScale = Math.max(
+        0,
+        Math.min(1, Number.isFinite(windStrength) ? windStrength / 0.35 : 1),
       );
+      const alongWind = x * wx - y * wy;
+      const crossWind = x * wy + y * wx;
+      const broadWindBank =
+        windDirScale > 1e-4
+          ? smoothValueNoise2D(
+              alongWind / (86 * sceneScale),
+              crossWind / (46 * sceneScale),
+              91 + salt,
+            )
+          : 0.5;
       const broadMeadowSwell = smoothValueNoise2D(
         (x * 0.85 + y * 0.52) / (64 * sceneScale),
         (-x * 0.52 + y * 0.85) / (64 * sceneScale),
         113 + salt,
       );
-      const landscapeDrift = 0.62 * broadWindBank + 0.38 * broadMeadowSwell;
+      const windWeight = 0.62 * windDirScale;
+      const landscapeDrift = windWeight * broadWindBank + (1 - windWeight) * broadMeadowSwell;
       // Stretch smooth noise (whose values cluster near 0.3..0.7) to fill [0..1] cleanly,
       // matching `prop-deposition.ts`'s temporal spread so ground coverage tracks buildings/trees
       // smoothly across 20% -> 37% -> 55% -> 78% -> 100% without a sudden jump at 50%!

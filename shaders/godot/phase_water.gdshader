@@ -8,6 +8,7 @@ shader_type canvas_item;
 
 uniform float front_progress = 0.0;   // 0 = open water, 1 = fully frozen/transformed
 uniform int drift_stage = 0;          // 0..3 snow/petal drift stage on frozen surface
+uniform bool synchronized_wavefront = false; // true for SynchronizedWavefront (R stores arrival rank in 0..254)
 uniform vec3 water_ramp[5];
 uniform vec3 rim_color = vec3(0.95, 0.98, 1.0);
 
@@ -19,7 +20,7 @@ bool is_open(sampler2D map, vec2 uv, float front_rank) {
 void fragment() {
 	vec4 m = texture(TEXTURE, UV);
 	float rank = round(m.r * 255.0);
-	float front_rank = front_progress * 245.0;
+	float front_rank = front_progress * (synchronized_wavefront ? 254.0 : 245.0);
 	if (m.a == 0.0 || rank >= front_rank) {
 		COLOR = vec4(0.0);
 	} else {

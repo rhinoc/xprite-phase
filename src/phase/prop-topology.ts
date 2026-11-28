@@ -58,6 +58,7 @@ export interface PropTopologyIntrinsic {
   readonly rawMaxY: number[];
   readonly rawSumL: Float64Array;
   readonly rawStdLum: Float32Array;
+  readonly rawOwnerCid: Int32Array;
   readonly compMap: Int32Array;
   readonly nextCid: number;
   readonly compMinX: number[];
@@ -278,23 +279,49 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
     }
   }
 
-  for (let a = 0; a < numRaw; a++) {
-    if (rawArea[a] > 280) continue;
+  // Spatial bucket index over larger raw components so nested small regions find their
+  // enclosing box in O(1) expected time instead of O(numRaw^2) on fragmented sprite sheets!
+  if (numRaw > 0) {
+    const CELL = 16;
+    const gridW = Math.max(1, Math.ceil(width / CELL));
+    const gridH = Math.max(1, Math.ceil(height / CELL));
+    const buckets: number[][] = Array.from({ length: gridW * gridH }, () => []);
     for (let b = 0; b < numRaw; b++) {
-      if (a === b || rawArea[b] <= rawArea[a]) continue;
-      if (
-        rawMinX[a] >= rawMinX[b] - 1 &&
-        rawMaxX[a] <= rawMaxX[b] + 1 &&
-        rawMinY[a] >= rawMinY[b] - 1 &&
-        rawMaxY[a] <= rawMaxY[b] + 1
-      ) {
-        unionRaw(b, a);
-        break;
+      if (rawArea[b] <= 1) continue;
+      const gx0 = Math.max(0, (rawMinX[b] - 1) >> 4);
+      const gx1 = Math.min(gridW - 1, (rawMaxX[b] + 1) >> 4);
+      const gy0 = Math.max(0, (rawMinY[b] - 1) >> 4);
+      const gy1 = Math.min(gridH - 1, (rawMaxY[b] + 1) >> 4);
+      for (let gy = gy0; gy <= gy1; gy++) {
+        const gRow = gy * gridW;
+        for (let gx = gx0; gx <= gx1; gx++) {
+          buckets[gRow + gx].push(b);
+        }
+      }
+    }
+    for (let a = 0; a < numRaw; a++) {
+      if (rawArea[a] > 280) continue;
+      const gx = Math.min(gridW - 1, Math.max(0, rawMinX[a] >> 4));
+      const gy = Math.min(gridH - 1, Math.max(0, rawMinY[a] >> 4));
+      const cands = buckets[gy * gridW + gx];
+      for (let k = 0; k < cands.length; k++) {
+        const b = cands[k];
+        if (a === b || rawArea[b] <= rawArea[a]) continue;
+        if (
+          rawMinX[a] >= rawMinX[b] - 1 &&
+          rawMaxX[a] <= rawMaxX[b] + 1 &&
+          rawMinY[a] >= rawMinY[b] - 1 &&
+          rawMaxY[a] <= rawMaxY[b] + 1
+        ) {
+          unionRaw(b, a);
+          break;
+        }
       }
     }
   }
 
   const rootToCid = new Map<number, number>();
+  const rawOwnerCid = new Int32Array(numRaw).fill(-1);
   const compMap = new Int32Array(count).fill(-1);
   for (let i = 0; i < count; i++) {
     const r = rawComp[i];
@@ -305,6 +332,7 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
       cid = rootToCid.size;
       rootToCid.set(root, cid);
     }
+    rawOwnerCid[r] = cid;
     compMap[i] = cid;
   }
 
@@ -855,8 +883,14 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
     const aboveSeamCols = new Int32Array(clusterCount);
     const belowSeamCols = new Int32Array(clusterCount);
     const aboveLumSum = new Float64Array(clusterCount);
+    const aboveLSum = new Float64Array(clusterCount);
+    const aboveASum = new Float64Array(clusterCount);
+    const aboveBSum = new Float64Array(clusterCount);
     const aboveLumWeight = new Int32Array(clusterCount);
     const belowLumSum = new Float64Array(clusterCount);
+    const belowLSum = new Float64Array(clusterCount);
+    const belowASum = new Float64Array(clusterCount);
+    const belowBSum = new Float64Array(clusterCount);
     const belowLumWeight = new Int32Array(clusterCount);
     const hasDarkerLeft = new Uint8Array(clusterCount);
     const hasDarkerRight = new Uint8Array(clusterCount);
@@ -880,12 +914,26 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
       if (seamed) rec.seamed++;
     };
 
-    // Vertical column transitions & sky/seam exposure per cluster
+    // Vertical column transitions & true open-sky / seam exposure per cluster:
+    // Use each column's first foreground pixel `colFirstFgY[x]` so interior holes or under-overhang
+    // gaps are NEVER mistaken for open sky, while 1-2px exterior outlines above roofs stay exposed!
+    const colFirstFgY = new Int32Array(width).fill(-1);
+    for (let x = 0; x < width; x++) {
+      for (let y = 0; y < height; y++) {
+        if (foreground[y * width + x]) {
+          colFirstFgY[x] = y;
+          break;
+        }
+      }
+    }
+
     const lastSkyCol = new Int32Array(clusterCount).fill(-1);
     const lastAboveSeamCol = new Int32Array(clusterCount).fill(-1);
     const lastBelowSeamCol = new Int32Array(clusterCount).fill(-1);
 
     for (let x = 0; x < width; x++) {
+      const firstFgY = colFirstFgY[x];
+      const colCroppedAtTop = firstFgY === 0 && (croppedTopCol[x] === 1 || topBorderFullBleed);
       for (let y = 0; y < height; y++) {
         const i = y * width + x;
         if (!foreground[i] || thinOutline[i]) continue;
@@ -896,10 +944,17 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
         // Check upward boundary of cluster `c` at `(x, y)`
         const sameAbove = y > 0 && foreground[i - width] && !thinOutline[i - width] && labels[i - width] === c;
         if (!sameAbove) {
-          const skyDirect = y === 0 || !foreground[i - width];
-          const skyViaOut =
-            y >= 2 && thinOutline[i - width] === 1 && !foreground[i - width * 2];
-          if ((skyDirect || skyViaOut) && !croppedTopCol[x] && !topBorderFullBleed) {
+          let isTrueOpenSky = false;
+          if (!colCroppedAtTop && firstFgY >= 0 && y >= firstFgY && y - firstFgY <= 2) {
+            isTrueOpenSky = true;
+            for (let sy = firstFgY; sy < y; sy++) {
+              if (!thinOutline[sy * width + x]) {
+                isTrueOpenSky = false;
+                break;
+              }
+            }
+          }
+          if (isTrueOpenSky) {
             if (lastSkyCol[c] !== x) {
               lastSkyCol[c] = x;
               skyCols[c]++;
@@ -923,6 +978,9 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
                     aboveSeamCols[c]++;
                   }
                   aboveLumSum[c] += clusterMeanLum[uc];
+                  aboveLSum[c] += clusterMeanL[uc];
+                  aboveASum[c] += clusterMeanA[uc];
+                  aboveBSum[c] += clusterMeanB[uc];
                   aboveLumWeight[c]++;
                 }
               }
@@ -952,6 +1010,9 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
                   belowSeamCols[c]++;
                 }
                 belowLumSum[c] += clusterMeanLum[dc];
+                belowLSum[c] += clusterMeanL[dc];
+                belowASum[c] += clusterMeanA[dc];
+                belowBSum[c] += clusterMeanB[dc];
                 belowLumWeight[c]++;
                 const lo = c < dc ? c : dc;
                 const hi = c < dc ? dc : c;
@@ -1025,12 +1086,29 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
       if (belowLumWeight[c] > 0) clusterBelowMeanLum[c] = belowLumSum[c] / belowLumWeight[c];
       const cid = clusterCompId[c];
       const compW = cid >= 0 ? Math.max(1, compMaxX[cid] - compMinX[cid] + 1) : width;
+      // An interior cluster is a flat wall inset (window/plaque) ONLY when surrounded on left & right
+      // by darker flatter wall AND the regions above and below share the SAME surrounding wall material
+      // (so protruding doorway arch caps & flared palisade collars separating two different materials
+      // above vs below are NEVER suppressed!).
+      let sameWallAboveAndBelow = true;
+      if (aboveLumWeight[c] > 0 && belowLumWeight[c] > 0) {
+        const aL = aboveLSum[c] / aboveLumWeight[c];
+        const aA = aboveASum[c] / aboveLumWeight[c];
+        const aB = aboveBSum[c] / aboveLumWeight[c];
+        const bL = belowLSum[c] / belowLumWeight[c];
+        const bA = belowASum[c] / belowLumWeight[c];
+        const bB = belowBSum[c] / belowLumWeight[c];
+        const abOklabDist = Math.sqrt(0.35 * (aL - bL) ** 2 + (aA - bA) ** 2 + (aB - bB) ** 2);
+        if (abOklabDist >= 0.055) {
+          sameWallAboveAndBelow = false;
+        }
+      }
       if (
         clusterTopSkyFrac[c] === 0 &&
         hasDarkerLeft[c] === 1 &&
         hasDarkerRight[c] === 1 &&
-        spanX < compW * 0.45 &&
-        clusterAboveSeamFrac[c] < 0.65
+        sameWallAboveAndBelow &&
+        spanX < compW * 0.58
       ) {
         clusterEnclosedInset[c] = 1;
       }
@@ -1075,6 +1153,7 @@ export function analyzePropTopology(layer: LayerGBuffer25D): PropTopologyIntrins
     rawMaxY,
     rawSumL,
     rawStdLum,
+    rawOwnerCid,
     compMap,
     nextCid,
     compMinX,

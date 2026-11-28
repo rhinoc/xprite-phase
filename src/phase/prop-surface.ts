@@ -123,6 +123,7 @@ export function analyzePropCanopySurfaceIntrinsic(
     rawMaxY,
     rawSumL,
     rawStdLum,
+    rawOwnerCid,
     compMap,
     nextCid,
     compMinX,
@@ -153,12 +154,15 @@ export function analyzePropCanopySurfaceIntrinsic(
     clusterRag,
   } = topo;
 
-  // Group non-outline `@xprite/lighter` clusters by owning component for O(K) RAG queries
+  // Group non-outline `@xprite/lighter` clusters by owning component and raw interior region for O(1) RAG queries
   const compClusters: number[][] = Array.from({ length: nextCid }, () => []);
+  const rawClusters: number[][] = Array.from({ length: numRaw }, () => []);
   for (let c = 0; c < clusterRag.clusterCount; c++) {
     if (clusterRag.clusterArea[c] === 0 || clusterRag.clusterIsOutline[c]) continue;
     const ccid = clusterRag.clusterCompId[c];
     if (ccid >= 0 && ccid < nextCid) compClusters[ccid].push(c);
+    const crid = clusterRag.clusterRawId[c];
+    if (crid >= 0 && crid < numRaw) rawClusters[crid].push(c);
   }
   const clusterInUpperRag = new Uint8Array(clusterRag.clusterCount);
   const clusterSeamedLowerRag = new Uint8Array(clusterRag.clusterCount);
@@ -219,14 +223,16 @@ export function analyzePropCanopySurfaceIntrinsic(
     const lowerBandEnd = Math.round(cSpanY * 0.94);
     let topBandMaxW = 1;
     let botBandMaxW = 1;
-    let botBandMaxOcc = 0;
+    let botBandOccSum = 0;
+    let botBandRows = 0;
     for (let ry = 0; ry < cSpanY; ry++) {
       const rw = rowMaxX[ry] >= rowMinX[ry] ? rowMaxX[ry] - rowMinX[ry] + 1 : 0;
       const occ = rowOccupiedW[ry];
       if (ry < upperBandEnd && rw > topBandMaxW) topBandMaxW = rw;
       if (ry >= lowerBandStart && ry <= lowerBandEnd) {
         if (rw > botBandMaxW) botBandMaxW = rw;
-        if (occ > botBandMaxOcc) botBandMaxOcc = occ;
+        botBandOccSum += occ;
+        botBandRows++;
       }
       // Record the FIRST row reaching full width (`rw > maxRowW`, not `>=`):
       // a peaked house reaches full width at its eave (~35-45%) and drops straight down,
@@ -271,6 +277,7 @@ export function analyzePropCanopySurfaceIntrinsic(
     // silhouette widens continuously down to a broad SOLID base (`botBandMaxOcc >= maxRowW * 0.65`,
     // excluding hollow two-legged arches!) with a rounded upper arch (`topTaper >= 0.34`),
     // mutually exclusive with permeable conical foliage and explicitly skipping floating layers (`grounded === false`)!
+    const botBandMeanOcc = botBandRows > 0 ? botBandOccSum / botBandRows : 0;
     if (
       layer.role !== LayerRole.Canopy &&
       layer.grounded !== false &&
@@ -281,7 +288,7 @@ export function analyzePropCanopySurfaceIntrinsic(
       topTaper >= 0.34 &&
       topTaper < 0.75 &&
       botBandMaxW >= maxRowW * 0.78 &&
-      botBandMaxOcc >= maxRowW * 0.65
+      botBandMeanOcc >= maxRowW * 0.68
     ) {
       compIsGroundedDome[cid] = 1;
     }
@@ -351,9 +358,15 @@ export function analyzePropCanopySurfaceIntrinsic(
               const nb = edge.to;
               if (clusterInUpperRag[nb] || clusterRag.clusterCompId[nb] !== cid) continue;
               const nbSpanX = Math.max(1, clusterRag.clusterMaxX[nb] - clusterRag.clusterMinX[nb] + 1);
-              const isWideHorizSeam = edge.vertical && edge.seamed >= Math.max(3, nbSpanX * 0.45);
+              const isBelowCur = clusterRag.clusterMinY[nb] > clusterRag.clusterMinY[cur];
+              // Aggregate seam check (`clusterAboveSeamFrac[nb]`) prevents splitting a roof into
+              // multiple color bands from weakening a continuous horizontal eave outline!
+              const isWideHorizSeam =
+                edge.vertical &&
+                (edge.seamed >= Math.max(3, nbSpanX * 0.45) ||
+                  (isBelowCur && edge.seamed > 0 && clusterRag.clusterAboveSeamFrac[nb] >= 0.45));
               if (isWideHorizSeam) {
-                if (clusterRag.clusterMinY[nb] > clusterRag.clusterMinY[cur]) {
+                if (isBelowCur) {
                   clusterSeamedLowerRag[nb] = 1;
                 }
                 continue;
@@ -673,31 +686,23 @@ export function analyzePropCanopySurfaceIntrinsic(
       botSeamOverSolidCols >= rW * 0.70 &&
       topFlatness <= Math.max(6, Math.round(rH * 0.45));
 
-    // Verify genuine 3D deck contrast or thin slab proportion via Cluster RAG so a flat 2D card
-    // split by an arbitrary horizontal divider line is not falsely promoted into a 3D top deck.
+    // Verify genuine 3D deck contrast or thin slab proportion via Cluster RAG (O(1) rawOwnerCid & rawClusters,
+    // strictly mirror-symmetric!) so a flat 2D card split by an arbitrary horizontal divider line is rejected.
+    const ownerCid = rawOwnerCid[r];
     if (openSkyFlatDeck) {
-      const sampleX = Math.round((rawMinX[r] + rawMaxX[r]) * 0.5);
-      const sampleY = Math.round((rawMinY[r] + rawMaxY[r]) * 0.5);
-      const ownerCid =
-        compMap[rawMinY[r] * width + sampleX] >= 0
-          ? compMap[rawMinY[r] * width + sampleX]
-          : compMap[sampleY * width + sampleX];
       const ownerSpanY = ownerCid >= 0 ? Math.max(1, compMaxY[ownerCid] - compMinY[ownerCid] + 1) : rH;
       const rawMeanL = rawSumL[r] / Math.max(1, rawArea[r]);
       let belowLumSum = 0;
       let belowLumW = 0;
-      if (ownerCid >= 0) {
-        for (const c of compClusters[ownerCid]) {
-          if (clusterRag.clusterRawId[c] !== r) continue;
-          if (clusterRag.clusterBelowMeanLum[c] >= 0) {
-            const cw = Math.max(1, clusterRag.clusterMaxX[c] - clusterRag.clusterMinX[c] + 1);
-            belowLumSum += clusterRag.clusterBelowMeanLum[c] * cw;
-            belowLumW += cw;
-          }
+      for (const c of rawClusters[r]) {
+        if (clusterRag.clusterBelowMeanLum[c] >= 0) {
+          const cw = Math.max(1, clusterRag.clusterMaxX[c] - clusterRag.clusterMinX[c] + 1);
+          belowLumSum += clusterRag.clusterBelowMeanLum[c] * cw;
+          belowLumW += cw;
         }
       }
       const hasBrighterTopFace = belowLumW > 0 && rawMeanL >= belowLumSum / belowLumW + 0.035;
-      const isThinArchitecturalSlab = rH <= Math.max(10, Math.round(ownerSpanY * 0.30));
+      const isThinArchitecturalSlab = rH <= Math.round(ownerSpanY * 0.30);
       if (!hasBrighterTopFace && !isThinArchitecturalSlab) {
         openSkyFlatDeck = false;
       }
@@ -705,11 +710,6 @@ export function analyzePropCanopySurfaceIntrinsic(
 
     let recessedUpperDeck = false;
     if (!openSkyFlatDeck && botSeamOverSolidCols >= rW * 0.55 && fillRatio >= 0.50 && rW >= 12 && rH >= 5) {
-      const sampleCid = compMap[rawMinY[r] * width + Math.round((rawMinX[r] + rawMaxX[r]) * 0.5)];
-      const ownerCid =
-        sampleCid >= 0
-          ? sampleCid
-          : compMap[Math.round((rawMinY[r] + rawMaxY[r]) * 0.5) * width + Math.round((rawMinX[r] + rawMaxX[r]) * 0.5)];
       if (ownerCid >= 0) {
         const cMinY = compMinY[ownerCid];
         const cSpanY = Math.max(1, compMaxY[ownerCid] - cMinY + 1);
@@ -1081,8 +1081,17 @@ export function analyzePropCanopySurfaceIntrinsic(
           hitBottomBound &&
           capH <= maxCapH;
 
-        if (isFramedTopCap || isFlaredCollarShoulder) {
+        if (isFlaredCollarShoulder) {
           rawCapRimSeed[i] = 1;
+        } else if (isFramedTopCap) {
+          const seedC = labels[i];
+          if (
+            seedC < 0 ||
+            seedC >= clusterRag.clusterCount ||
+            clusterRag.clusterEnclosedInset[seedC] === 0
+          ) {
+            rawCapRimSeed[i] = 1;
+          }
         }
       }
 
@@ -1245,19 +1254,43 @@ export function analyzePropCanopySurfaceIntrinsic(
 
       if (isBroadOrStepped && !isEnclosedBrightInset) {
         for (let rx = start; rx < x; rx++) {
-          if (foreground[row + rx] && !thinOutline[row + rx] && !isNarrowSupportStem[row + rx]) {
-            validTierSeed[row + rx] = 1;
+          const pi = row + rx;
+          if (!foreground[pi] || thinOutline[pi] || isNarrowSupportStem[pi]) continue;
+          // Per-pixel RAG check: reject flat vertical masonry courses (e.g. Row 2 wall bricks
+          // below an eave shadow) that neither face sky nor sit on an upward silhouette step
+          // and stay darker than the component's own mean luminance (or continue flat below).
+          if (compIsMultiTierVolume[cid] === 0 && silNormalY[pi] < 0.14) {
+            const pc = labels[pi];
+            if (pc >= 0 && pc < clusterRag.clusterCount) {
+              if (!rawTierStepsOut[pi] && clusterRag.clusterEnclosedInset[pc] === 1) continue;
+              if (
+                clusterRag.clusterTopSkyFrac[pc] < 0.15 &&
+                clusterRag.clusterAboveMeanLum[pc] >= 0 &&
+                Math.abs(clusterRag.clusterMeanGeomNy[pc]) < 0.14 &&
+                (clusterRag.clusterBelowMeanLum[pc] >= clusterRag.clusterMeanLum[pc] - 0.035 ||
+                  clusterRag.clusterMeanLum[pc] < compMeanLum[cid])
+              ) {
+                continue;
+              }
+            }
           }
+          validTierSeed[pi] = 1;
         }
       }
     }
   }
 
   // Validate 8-connected curved/diagonal architectural top-cap rims (`rawCapRimSeed`)
-  // + O(K) Cluster-RAG framed horizontal architectural cornices / door lintels / palisade collars!
+  // + O(K) Cluster-RAG framed horizontal architectural cornices / door lintels / palisade collars
   const validCapRimMask = new Uint8Array(count);
   for (let c = 0; c < clusterRag.clusterCount; c++) {
-    if (clusterRag.clusterArea[c] < 4 || clusterRag.clusterIsOutline[c]) continue;
+    if (
+      clusterRag.clusterArea[c] < 4 ||
+      clusterRag.clusterIsOutline[c] ||
+      clusterRag.clusterEnclosedInset[c] === 1
+    ) {
+      continue;
+    }
     const cid = clusterRag.clusterCompId[c];
     if (cid < 0 || compIsMultiTierVolume[cid] === 1) continue;
     const cSpanY = Math.max(1, compMaxY[cid] - compMinY[cid] + 1);
@@ -1284,7 +1317,7 @@ export function analyzePropCanopySurfaceIntrinsic(
       if (cPixels) {
         for (let k = 0; k < cPixels.length; k++) {
           const pi = cPixels[k];
-          if (foreground[pi] && !thinOutline[pi] && !isNarrowSupportStem[pi] && botRun[pi] >= 5) {
+          if (foreground[pi] && !thinOutline[pi] && !isNarrowSupportStem[pi] && botRun[pi] >= 4) {
             validCapRimMask[pi] = 1;
             validTierSeed[pi] = 1;
           }
