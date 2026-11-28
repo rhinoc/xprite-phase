@@ -7,6 +7,8 @@ import {
   segmentLightingMapSource,
   UINT8_MAX,
 } from "@xprite/lighter";
+import { exactEuclideanDistanceTransform } from "../base/edt.js";
+import { rgbToOklab } from "../base/oklab-math.js";
 import {
   LayerRole,
   type ClusterRegion,
@@ -17,16 +19,15 @@ import {
 
 const DEFAULT_OUTLINE_COLOR: Rgba = [32, 34, 46, 255];
 const MIN_LUMINANCE_RANGE = 0.04;
-const CLUMP_LUMINANCE_JUMP = 0.11;
-const CLUMP_NORMAL_Y_THRESHOLD = 0.3;
-const CLUMP_CAVITY_THRESHOLD = 0.2;
-const LEDGE_NORMAL_Y_THRESHOLD = 0.24;
+const CLUMP_NORMAL_Y_THRESHOLD = 0.22;
+const LEDGE_NORMAL_Y_THRESHOLD = 0.22;
 const MIN_ADAPTIVE_CAP = 1.6;
 const MAX_ADAPTIVE_CAP = 4.8;
 const MAX_LEDGE_RUN = 99;
 
 function presetForRole(role: LayerRole): NormalMapPreset {
   switch (role) {
+    case LayerRole.Backdrop:
     case LayerRole.Ground:
     case LayerRole.Water:
     case LayerRole.Path:
@@ -39,49 +40,26 @@ function presetForRole(role: LayerRole): NormalMapPreset {
   }
 }
 
+function wrapAngleDeg(angle: number): number {
+  return ((Math.round(angle) % 360) + 360) % 360;
+}
+
+/**
+ * Resolve `LayerRole` conservatively without guessing semantics from arbitrary layer IDs,
+ * display names, or canvas occupancy:
+ * - Explicit caller-declared roles (`Backdrop`, `Ground`, `Water`, `Path`, `WaterProp`, `Prop`, `Canopy`)
+ *   are always honored verbatim.
+ * - `LayerRole.Auto` / omitted roles fall back conservatively to `LayerRole.Prop` (2.5D upward-facing surface
+ *   deposition only), NEVER assuming "fills the canvas = flat walkable Ground"!
+ */
 function inferLayerRole(input: SceneLayerInput): LayerRole {
   if (input.role && input.role !== LayerRole.Auto) return input.role;
-  const idLower = `${input.id} ${input.name ?? ""}`.toLowerCase();
-  if (
-    idLower.includes("water") &&
-    (idLower.includes("prop") || idLower.includes("rock") || idLower.includes("shrine"))
-  ) {
-    return LayerRole.WaterProp;
-  }
-  if (
-    idLower.includes("water") ||
-    idLower.includes("pond") ||
-    idLower.includes("lake") ||
-    idLower.includes("ocean")
-  ) {
-    return LayerRole.Water;
-  }
-  if (idLower.includes("path") || idLower.includes("road") || idLower.includes("bridge")) {
-    return LayerRole.Path;
-  }
-  if (
-    idLower.includes("canopy") ||
-    idLower.includes("foliage") ||
-    idLower.includes("tree") ||
-    idLower.includes("roof")
-  ) {
-    return LayerRole.Canopy;
-  }
-  if (
-    idLower.includes("ground") ||
-    idLower.includes("floor") ||
-    idLower.includes("grass") ||
-    idLower.includes("terrain")
-  ) {
-    return LayerRole.Ground;
-  }
-  const { width, height, data } = input.pixels;
-  const count = width * height;
-  let opaque = 0;
-  for (let i = 0; i < count; i++) {
-    if (data[i * 4 + 3] > 0) opaque++;
-  }
-  return opaque >= count * 0.92 ? LayerRole.Ground : LayerRole.Prop;
+  return LayerRole.Prop;
+}
+
+export interface ReconstructGBufferOptions {
+  readonly paintedLightAngle?: number;
+  readonly paintedLightInfluence?: number;
 }
 
 /**
@@ -92,13 +70,22 @@ function inferLayerRole(input: SceneLayerInput): LayerRole {
 export function reconstructLayerGBuffer25D(
   input: SceneLayerInput,
   index = 0,
+  options: ReconstructGBufferOptions = {},
 ): LayerGBuffer25D {
   assertPixelBuffer(input.pixels, `layer(${input.id}).pixels`);
   const { width, height, data } = input.pixels;
   const count = width * height;
+  if (input.phaseMask && input.phaseMask.length !== count) {
+    throw new RangeError(
+      `layer(${input.id}).phaseMask length (${input.phaseMask.length}) must match width * height (${count})`,
+    );
+  }
   const role = inferLayerRole(input);
   const isFlatRole =
-    role === LayerRole.Ground || role === LayerRole.Water || role === LayerRole.Path;
+    role === LayerRole.Backdrop ||
+    role === LayerRole.Ground ||
+    role === LayerRole.Water ||
+    role === LayerRole.Path;
 
   let fg: Uint8Array;
   let foregroundArea: number;
@@ -112,14 +99,19 @@ export function reconstructLayerGBuffer25D(
   let silhouetteDistance: Float32Array;
   let paintedSignal: Float32Array;
   let estimatedLightAngle: number | null;
+  let estimatedLightFit = 0;
+  let effectiveLightAngle: number | null;
   let heightField: Float32Array;
   let normalMap: LayerGBuffer25D["normalMap"];
   const normalX = new Float32Array(count);
   const normalY = new Float32Array(count);
   const normalZ = new Float32Array(count);
+  const pixL = new Float32Array(count);
+  const pixA = new Float32Array(count);
+  const pixB = new Float32Array(count);
 
   if (isFlatRole) {
-    // Fast flat-terrain path for Ground, Water, and Path layers
+    // Fast flat-terrain / backdrop path for Backdrop, Ground, Water, and Path layers
     const segmented = segmentLightingMapSource(input.pixels, LightingMapRegionMode.ExactRgb);
     fg = segmented.fg;
     foregroundArea = segmented.foregroundArea;
@@ -130,12 +122,50 @@ export function reconstructLayerGBuffer25D(
     labels = segmented.labels;
     clusters = [];
     thinOutline = new Uint8Array(count);
-    silhouetteDistance = new Float32Array(count);
+    silhouetteDistance =
+      role === LayerRole.Path && foregroundArea > 0
+        ? exactEuclideanDistanceTransform(width, height, (i) => !fg[i])
+        : new Float32Array(count);
     paintedSignal =
-      foregroundArea > 0
+      role !== LayerRole.Backdrop && foregroundArea > 0
         ? computePaintedLightSignal(width, height, fg, foregroundArea, lum)
         : new Float32Array(count);
+    if (role === LayerRole.Path && foregroundArea > 0 && lumRange >= 0.12) {
+      // Extract real dark structural outlines on Path layers (bridges, piers, framed stone paths)
+      // so exterior outline lifting uses the artwork's actual ink color instead of a fallback navy!
+      const darkCut = Math.min(0.24, minLum + 0.22 * lumRange);
+      for (let y = 0; y < height; y++) {
+        const row = y * width;
+        for (let x = 0; x < width; x++) {
+          const i = row + x;
+          if (!fg[i] || lum[i] > darkCut) continue;
+          const l = lum[i];
+          const bordersAirOrLight =
+            x === 0 ||
+            x === width - 1 ||
+            y === 0 ||
+            y === height - 1 ||
+            !fg[i - 1] ||
+            !fg[i + 1] ||
+            !fg[i - width] ||
+            !fg[i + width] ||
+            lum[i - 1] > l + 0.08 ||
+            lum[i + 1] > l + 0.08 ||
+            lum[i - width] > l + 0.08 ||
+            lum[i + width] > l + 0.08;
+          if (bordersAirOrLight) {
+            thinOutline[i] = 1;
+          }
+        }
+      }
+    }
     estimatedLightAngle = null;
+    estimatedLightFit = 0;
+    const flatCustomAngle = input.paintedLightAngle ?? options.paintedLightAngle;
+    effectiveLightAngle =
+      typeof flatCustomAngle === "number" && Number.isFinite(flatCustomAngle)
+        ? wrapAngleDeg(flatCustomAngle)
+        : null;
     heightField = new Float32Array(count);
 
     const nmData = new Uint8ClampedArray(count * 4);
@@ -153,15 +183,29 @@ export function reconstructLayerGBuffer25D(
     }
     normalMap = { width, height, data: nmData };
   } else {
-    // Full 2.5D Intrinsic Geometry directly from @xprite/lighter's native Float32 buffers!
+    // Full 2.5D Intrinsic Geometry directly from `@xprite/lighter`'s native Float32 buffers!
+    // Pass custom painted-light GT when provided; omit `paintedLightAngle` when unset so `@xprite/lighter`
+    // runs automatic contour-shading light estimation (with automatic fade-to-0 on flat/unlit sprites).
+    const rawCustomAngle = input.paintedLightAngle ?? options.paintedLightAngle;
+    const hasCustomAngle =
+      typeof rawCustomAngle === "number" && Number.isFinite(rawCustomAngle);
+    const wrappedCustomAngle = hasCustomAngle ? wrapAngleDeg(rawCustomAngle) : undefined;
+    const rawInfluence = input.paintedLightInfluence ?? options.paintedLightInfluence;
+    const paintedLightInfluence =
+      typeof rawInfluence === "number" && Number.isFinite(rawInfluence)
+        ? Math.max(0, Math.min(100, Math.round(rawInfluence)))
+        : 60;
+
     const geom = createNormalMapGenerator(input.pixels).generateGeometry({
       preset: presetForRole(role),
       shapeStrength: 110,
       normalStrength: 100,
       smoothing: 2,
-      facets: 35,
+      facets: 65,
       mergeOutlines: true,
-      paintedLightInfluence: 65,
+      invertY: false,
+      paintedLightInfluence,
+      ...(wrappedCustomAngle !== undefined ? { paintedLightAngle: wrappedCustomAngle } : {}),
     });
 
     const seg = geom.segmented;
@@ -176,6 +220,9 @@ export function reconstructLayerGBuffer25D(
     silhouetteDistance = geom.silhouetteDistance;
     paintedSignal = geom.lightSignal;
     estimatedLightAngle = geom.paintedLight?.angle ?? null;
+    estimatedLightFit = geom.paintedLight?.fit ?? 0;
+    effectiveLightAngle =
+      wrappedCustomAngle !== undefined ? wrappedCustomAngle : estimatedLightAngle;
     heightField = geom.heightField;
     normalMap = geom.normalMap;
 
@@ -211,28 +258,30 @@ export function reconstructLayerGBuffer25D(
       };
     });
 
-    // Blend @xprite/lighter's native Float32 faceted directions with local height relief gradient
+    // Use `@xprite/lighter`'s native unit Float32 directions faithfully (preserving `mergeOutlines`
+    // and exact custom/auto `paintedLightAngle` response without re-injecting raw heightField luminance dips).
     const dirs = geom.directions;
-    for (let y = 0; y < height; y++) {
-      const row = y * width;
-      for (let x = 0; x < width; x++) {
-        const i = row + x;
-        if (!fg[i]) continue;
-        const hC = heightField[i];
-        const hL = x > 0 && fg[i - 1] ? heightField[i - 1] : hC;
-        const hR = x < width - 1 && fg[i + 1] ? heightField[i + 1] : hC;
-        const hU = y > 0 && fg[i - width] ? heightField[i - width] : hC;
-        const hD = y < height - 1 && fg[i + width] ? heightField[i + width] : hC;
-        const gx = -(hR - hL) * 1.1;
-        const gy = (hD - hU) * 1.1;
-        const bx = 0.6 * dirs[i * 3] + 0.4 * gx;
-        const by = 0.6 * dirs[i * 3 + 1] + 0.4 * gy;
-        const bz = 0.6 * dirs[i * 3 + 2] + 0.4;
-        const len = Math.hypot(bx, by, bz) || 1;
-        normalX[i] = bx / len;
-        normalY[i] = by / len;
-        normalZ[i] = bz / len;
-      }
+    for (let i = 0; i < count; i++) {
+      if (!fg[i]) continue;
+      const nx = dirs[i * 3];
+      const ny = dirs[i * 3 + 1];
+      const nz = dirs[i * 3 + 2];
+      const len = Math.hypot(nx, ny, nz) || 1;
+      normalX[i] = nx / len;
+      normalY[i] = ny / len;
+      normalZ[i] = nz / len;
+    }
+  }
+
+  // Precompute Oklab `(L, a, b)` once per non-Backdrop layer for downstream ground/prop analysis
+  if (role !== LayerRole.Backdrop && foregroundArea > 0) {
+    for (let i = 0; i < count; i++) {
+      if (!fg[i]) continue;
+      const at = i * 4;
+      const [L, a, b] = rgbToOklab(data[at], data[at + 1], data[at + 2]);
+      pixL[i] = L;
+      pixA[i] = a;
+      pixB[i] = b;
     }
   }
 
@@ -274,8 +323,8 @@ export function reconstructLayerGBuffer25D(
       const nD = y < height - 1 && fg[i + width] ? normalY[i + width] : normalY[i];
       const divN = (nR - nL - (nD - nU)) * 0.85;
       curvature[i] = Math.max(-1, Math.min(1, divN));
-      const crevice = Math.max(0, -paintedSignal[i] * 3.1);
-      cavity[i] = Math.max(0, Math.min(1, 0.55 * crevice + 0.45 * Math.max(0, -curvature[i])));
+      const crevice = Math.max(0, -paintedSignal[i] * 2.5);
+      cavity[i] = Math.max(0, Math.min(1, 0.72 * Math.max(0, -curvature[i]) + 0.28 * crevice));
     }
   }
 
@@ -283,6 +332,13 @@ export function reconstructLayerGBuffer25D(
   const ledgeRows = new Float32Array(count).fill(MAX_LEDGE_RUN);
   const maxCapDepth = new Float32Array(count).fill(3.0);
   const collisionLedge = new Uint8Array(count);
+
+  // Detect full-bleed top camera crop (when >= 85% of top row y=0 is opaque, y=0 is the viewport edge, not open sky)
+  let topRowFg = 0;
+  for (let x = 0; x < width; x++) {
+    if (fg[x]) topRowFg++;
+  }
+  const topBorderFullBleed = topRowFg >= width * 0.85;
 
   for (let x = 0; x < width; x++) {
     let run = MAX_LEDGE_RUN;
@@ -307,7 +363,7 @@ export function reconstructLayerGBuffer25D(
       let maxLocalSpan = clusters[labels[i]] ? clusters[labels[i]].spanY : 4;
       for (let ky = y + 1; ky <= Math.min(height - 1, y + 5); ky++) {
         const ki = ky * width + x;
-        if (!fg[ki]) break;
+        if (!fg[ki] || thinOutline[ki]) break;
         const cSpan = clusters[labels[ki]] ? clusters[labels[ki]].spanY : 4;
         if (cSpan > maxLocalSpan) maxLocalSpan = cSpan;
       }
@@ -317,10 +373,11 @@ export function reconstructLayerGBuffer25D(
         Math.min(MAX_ADAPTIVE_CAP, 1.35 + Math.sqrt(effectiveSpan) * 0.58),
       );
 
-      const topBoundary = y === 0 || !fg[i - width];
-      // Crossing an internal top dark outline of a front dome/sprite overlapping in front of a back sprite:
-      // Must span at least 5 columns horizontally (dx = -2..+2 within y-2..y) and have >= 11px of non-outline body below
-      // so tiny 2-3px decorative dark leaf marks (like Mystic Woods' center leaf notch) never false-trigger!
+      const topBoundary = (y === 0 && !topBorderFullBleed) || (y > 0 && !fg[i - width]);
+      // Scale-adaptive internal top outline detection: adapts minimum body depth & horizontal span
+      // to local sprite size so tiny 8-12px sprites trigger cleanly while large sprites ignore tiny 2-3px leaf marks!
+      const minOutlineBody = Math.max(2, Math.min(8, Math.round(effectiveSpan * 0.25)));
+      const outlineHalfSpan = effectiveSpan >= 14 ? 2 : 1;
       const hasOutlineNear = (colX: number): boolean => {
         if (colX < 0 || colX >= width) return false;
         for (let oy = Math.max(0, y - 2); oy <= Math.min(height - 1, y); oy++) {
@@ -328,55 +385,65 @@ export function reconstructLayerGBuffer25D(
         }
         return false;
       };
+      let wideOutlineSpan = true;
+      for (let dx = -outlineHalfSpan; dx <= outlineHalfSpan; dx++) {
+        if (dx !== 0 && !hasOutlineNear(x + dx)) {
+          wideOutlineSpan = false;
+          break;
+        }
+      }
       const internalTopOutline =
         !topBoundary &&
         y >= 1 &&
         thinOutline[i - width] === 1 &&
         thinOutline[i] === 0 &&
-        nonOutlineBelow >= 11 &&
-        hasOutlineNear(x - 1) &&
-        hasOutlineNear(x + 1) &&
-        hasOutlineNear(x - 2) &&
-        hasOutlineNear(x + 2);
+        normalY[i] > LEDGE_NORMAL_Y_THRESHOLD &&
+        nonOutlineBelow >= minOutlineBody &&
+        wideOutlineSpan;
 
-      // Crossing a horizontal/arched dark shadow valley between an upper clump and a lower clump:
-      // Must span at least 5 columns horizontally (dx = -2..+2) so 1-3px decorative leaf dots or `v` marks
-      // inside a tree crown never false-trigger, while true secondary domes/boughs (>= 8px wide) always trigger!
-      const isDarkCreaseAboveAt = (colX: number): boolean => {
+      // Purely geometric horizontal concave-to-convex normal/curvature valley (zero raw albedo luminance jumps!)
+      const minValleyRun = Math.max(3, Math.min(6, Math.round(effectiveSpan * 0.22)));
+      const minValleyBody = Math.max(3, Math.min(6, Math.round(effectiveSpan * 0.22)));
+      const isGeometricCreaseAboveAt = (colX: number): boolean => {
         if (colX < 0 || colX >= width || y < 3) return false;
+        const curIdx = y * width + colX;
+        if (!fg[curIdx] || normalY[curIdx] <= CLUMP_NORMAL_Y_THRESHOLD) return false;
         const idx1 = (y - 1) * width + colX;
         const idx2 = (y - 2) * width + colX;
-        const idx3 = (y - 3) * width + colX;
-        const vLum = Math.min(
-          fg[idx1] ? lum[idx1] : 1,
-          fg[idx2] ? lum[idx2] : 1,
-          fg[idx3] ? lum[idx3] : 1,
-        );
-        const hasCav =
-          (fg[idx1] === 1 && cavity[idx1] > CLUMP_CAVITY_THRESHOLD) ||
-          (fg[idx2] === 1 && cavity[idx2] > CLUMP_CAVITY_THRESHOLD);
-        return (
-          lum[i] - vLum > CLUMP_LUMINANCE_JUMP ||
-          (normalY[i] > CLUMP_NORMAL_Y_THRESHOLD && hasCav)
-        );
+        const hasConcaveCrease =
+          (fg[idx1] === 1 && (curvature[idx1] < -0.15 || normalY[idx1] < -0.15)) ||
+          (fg[idx2] === 1 && (curvature[idx2] < -0.15 || normalY[idx2] < -0.15));
+        return hasConcaveCrease;
       };
+      let wideValleySpan = isGeometricCreaseAboveAt(x);
+      if (wideValleySpan) {
+        for (let dx = -outlineHalfSpan; dx <= outlineHalfSpan; dx++) {
+          if (dx !== 0 && !isGeometricCreaseAboveAt(x + dx)) {
+            wideValleySpan = false;
+            break;
+          }
+        }
+      }
       const hasHorizontalValleyAbove =
         y >= 3 &&
-        run >= 6 &&
-        nonOutlineBelow >= 6 &&
-        isDarkCreaseAboveAt(x) &&
-        isDarkCreaseAboveAt(x - 1) &&
-        isDarkCreaseAboveAt(x + 1) &&
-        isDarkCreaseAboveAt(x - 2) &&
-        isDarkCreaseAboveAt(x + 2);
+        run >= minValleyRun &&
+        nonOutlineBelow >= minValleyBody &&
+        wideValleySpan;
 
+      const nearFullBleedBorder =
+        topBorderFullBleed && (y <= 4 || x <= 2 || x >= width - 3);
       const internalClumpRidge =
-        !topBoundary && (internalTopOutline || hasHorizontalValleyAbove);
+        !topBoundary &&
+        !nearFullBleedBorder &&
+        (internalTopOutline || hasHorizontalValleyAbove);
 
       if (topBoundary || internalClumpRidge) {
         run = 0;
         currentCap = adaptiveD;
-        if (!isFlatRole && (topBoundary || normalY[i] > LEDGE_NORMAL_Y_THRESHOLD)) {
+        const canCatchParticle =
+          (!isFlatRole && (topBoundary || normalY[i] > LEDGE_NORMAL_Y_THRESHOLD)) ||
+          (topBoundary && (role === LayerRole.Path || (role === LayerRole.Ground && !topBorderFullBleed)));
+        if (canCatchParticle) {
           collisionLedge[i] = 1;
         }
       } else {
@@ -393,6 +460,8 @@ export function reconstructLayerGBuffer25D(
     role,
     zIndex: input.zIndex ?? index,
     visible: input.visible ?? true,
+    grounded: input.grounded,
+    phaseMask: input.phaseMask,
     width,
     height,
     pixels: input.pixels,
@@ -402,6 +471,9 @@ export function reconstructLayerGBuffer25D(
     minLuminance: minLum,
     maxLuminance: maxLum,
     luminanceRange: lumRange,
+    pixL,
+    pixA,
+    pixB,
     labels,
     clusters,
     thinOutline,
@@ -409,6 +481,8 @@ export function reconstructLayerGBuffer25D(
     silhouetteDistance,
     paintedLightSignal: paintedSignal,
     estimatedLightAngle,
+    estimatedLightFit,
+    effectiveLightAngle,
     heightField,
     normalX,
     normalY,

@@ -1,5 +1,6 @@
 import { clamp, UINT8_MAX } from "@xprite/lighter";
-import { hashU } from "../base/hash.js";
+import { hashU, smoothValueNoise2D } from "../base/hash.js";
+import { oklabToRgb, rgbToOklab } from "../base/oklab-math.js";
 import {
   ExtrudeKind,
   GroundPhaseMode,
@@ -41,7 +42,11 @@ function getOrCreateFrameResources(
   let res = sceneEvalCache.get(scene);
   if (!res) {
     res = {
-      pool: createParticlePool(width, height, layers.length),
+      pool: createParticlePool(
+        width,
+        height,
+        layers.map((l) => l.zIndex),
+      ),
       lutKey: "",
       lut: null,
       gradedLayers: null,
@@ -49,19 +54,21 @@ function getOrCreateFrameResources(
     sceneEvalCache.set(scene, res);
   }
 
-  const quantCool = Math.round(coolAmount * 200);
-  const key = `${preset.id}|${quantCool}|${preservePalette ? 1 : 0}|${hasAnyPhase ? 1 : 0}|${layeredCoupling ? 1 : 0}`;
+  const quantCoolInt = Math.round(coolAmount * 200);
+  const quantCool = quantCoolInt / 200;
+  const key = `${preset.id}|${quantCoolInt}|${preservePalette ? 1 : 0}|${hasAnyPhase ? 1 : 0}|${layeredCoupling ? 1 : 0}`;
   if (res.lutKey !== key || !res.lut || !res.gradedLayers) {
     const lut = createOklabPaletteLut(
       layers,
       preset.baseOklabShift,
-      coolAmount,
+      quantCool,
       preset.torchColor,
     );
     const gradedLayers = layers.map((layer) => {
       const arr = new Int32Array(count);
       const d = layer.pixels.data;
       const fg = layer.foreground;
+      const pm = layer.phaseMask;
       const applyAo =
         layeredCoupling && layer.role === LayerRole.Ground && hasAnyPhase;
       // Declaratively preserve liquid turquoise water color on Water layers when `preserveWaterBaseHue` is enabled
@@ -75,11 +82,12 @@ function getOrCreateFrameResources(
         const r = d[at];
         const g = d[at + 1];
         const b = d[at + 2];
+        const maskedOut = pm !== undefined && pm[i] === 0;
         let packed =
-          !hasAnyPhase || !preservePalette || skipBaseHueShift
+          !hasAnyPhase || !preservePalette || skipBaseHueShift || maskedOut
             ? (r << 16) | (g << 8) | b
             : lut.gradeBase(r, g, b);
-        if (applyAo && contactAo[i] > 0) {
+        if (applyAo && !maskedOut && contactAo[i] > 0) {
           const ao = 1.0 - contactAo[i] * 0.55;
           const ar = Math.round(((packed >>> 16) & UINT8_MAX) * ao);
           const ag = Math.round(((packed >>> 8) & UINT8_MAX) * ao);
@@ -239,35 +247,42 @@ export function evaluateSceneFrame(
     const isGroundOrPath =
       layer.role === LayerRole.Ground || layer.role === LayerRole.Path;
 
-    // Peripheral Silhouette Ash-Crumble Erosion on 2.5D Objects (Prop, Canopy, WaterProp)
+    // Peripheral Silhouette Ash-Crumble Erosion on 2.5D Objects (Prop, Canopy, WaterProp) AND Over-Water Wooden Bridges!
     // (Pirk et al. 2017 SIGGRAPH Asia + Pixel Composer `sh_erode.fsh` Diamond Kernel & `sh_mk_fracture.fsh` Staggered Brick Cells):
-    // As the pyrolysis flame front passes through a tree or structure (`delta = effectiveAccum - rankNorm > 0.08`),
-    // its thin outer foliage tips, twigs, and roof eaves (`silhouetteDistance <= maxErodeDist`) fracture into
-    // staggered pixel-art diamond/brick ash clusters and dissolve, while the inner charred trunk/wall skeleton remains standing!
+    // As the pyrolysis flame front sweeps through a tree, bridge, or structure, it progressively fractures and
+    // dissolves inward into glowing detached ember sparks and drifting ash so 100% progress truly consumes objects!
+    const isElevatedPath =
+      Boolean(ops.erodeElevatedPaths) &&
+      layer.role === LayerRole.Path &&
+      coupling.groundMask[idx] === 0;
+    const isDissolvableLayer =
+      (!isGroundOrPath && layer.role !== LayerRole.Water && layer.role !== LayerRole.Backdrop) ||
+      isElevatedPath;
+    const inPhaseMask = !layer.phaseMask || layer.phaseMask[idx] !== 0;
     if (
+      inPhaseMask &&
       preset.erodeOnFinalStage &&
-      !isGroundOrPath &&
-      layer.role !== LayerRole.Water &&
+      isDissolvableLayer &&
       st > 0 &&
       bake.continuousRank[idx] < UINT8_MAX &&
       effectiveAccum > 0.05
     ) {
       const delta = effectiveAccum - rankNorm;
       const silDist = layer.silhouetteDistance[idx];
-      const maxErodeDist = Math.min(5.5, 1.2 + Math.max(0, delta - 0.08) * 14.0);
-      if (delta > 0.085 && silDist <= maxErodeDist) {
+      const maxErodeDist = 1.5 + Math.max(0, delta - 0.05) * 44.0;
+      if (delta > 0.055 && silDist <= maxErodeDist) {
         const x = idx % width;
         const y = (idx / width) | 0;
         // Pixel Composer `sh_mk_fracture.fsh` staggered brick cell + `sh_erode.fsh` diamond parity kernel
         const rowCell = y >> 1;
         const brickX = (x + (rowCell & 1) * 2) >> 1;
-        const diamondParity = ((x + y) & 1) * 0.014;
+        const diamondParity = ((x + y) & 1) * 0.012;
         const cellH = hashU(brickX, rowCell, 709);
-        const erodeThreshold = 0.082 + silDist * 0.032 + cellH * 0.062 + diamondParity;
+        const erodeThreshold = 0.055 + silDist * 0.015 + cellH * 0.055 + diamondParity;
         if (delta >= erodeThreshold) {
-          // Leave a sparse 1px detached glowing ember spark right at the crumbling outer boundary (`MK_Fracture` detach)
-          if (delta < erodeThreshold + 0.016 && cellH < 0.22 && ((x + y) & 1) === 0) {
-            const sparkCol = preset.overlayRamp[4];
+          // Leave glowing detached ember sparks along the crumbling ash frontier (`MK_Fracture` detach)
+          if (delta < erodeThreshold + 0.030 && cellH < 0.34 && ((x + y) & 1) === 0) {
+            const sparkCol = delta < erodeThreshold + 0.014 ? preset.rimColor : preset.overlayRamp[4];
             const dstAt = idx * 4;
             outData[dstAt] = sparkCol[0];
             outData[dstAt + 1] = sparkCol[1];
@@ -284,7 +299,7 @@ export function evaluateSceneFrame(
     const isSynchronizedWavefront =
       waterMode === WaterPhaseMode.SynchronizedWavefront;
 
-    if (layer.role === LayerRole.Water && !isSynchronizedWavefront) {
+    if (inPhaseMask && layer.role === LayerRole.Water && !isSynchronizedWavefront) {
       const maxD = Math.max(1.0, coupling.maxShoreDistance);
       // - In DroughtRecession & ShorelineMat, shoreline recession / duckweed mat hugs the outer bank (up to ~40% of pond radius),
       //   keeping the center of the pond/lagoon as open liquid water!
@@ -297,62 +312,72 @@ export function evaluateSceneFrame(
             : waterMode === WaterPhaseMode.MagmaCrust
               ? maxD * 1.48 + 4.0
               : maxD + 2.5;
-      const front = effectiveFront * frontScale;
+      // Thermal inertia for `StefanFreeze`: water has much higher heat capacity & latent heat of fusion than
+      // land/foliage, so open water stays liquid during early dusting (`0%..22%`) while grass is still green,
+      // then nucleates delicate shore ice around `25%..45%` and closes smoothly into a solid lake by `100%`!
+      const waterFrontProgress =
+        waterMode === WaterPhaseMode.StefanFreeze
+          ? Math.pow(Math.max(0, (effectiveFront - 0.22) / 0.78), 1.45)
+          : effectiveFront;
+      const front = waterFrontProgress * frontScale;
       const d = (bake.continuousRank[idx] / 240.0) * maxD;
 
       if (waterMode === WaterPhaseMode.RainRipples) {
         // Jensen et al. (1999) + Pixel Composer `Node_MK_Rain` Wet Reflective Night Water with 2.5D Perspective Oval Ripples!
-        const x = idx % width;
-        const y = (idx / width) | 0;
-        const curR = (packed >>> 16) & UINT8_MAX;
-        const curG = (packed >>> 8) & UINT8_MAX;
-        const curB = packed & UINT8_MAX;
-        const baseWater = preset.waterRamp[1];
-        // Blend deep rainy night reflection with 30% original water shading so shore foam & depth remain readable
-        let col: Rgba = [
-          Math.round(curR * 0.30 + baseWater[0] * 0.70),
-          Math.round(curG * 0.30 + baseWater[1] * 0.70),
-          Math.round(curB * 0.30 + baseWater[2] * 0.70),
-          255,
-        ];
-        if (effectiveFront > 0.05 && coupling.shoreDistance[idx] >= 2.0) {
-          const cellSize = 18;
-          const gx = (x / cellSize) | 0;
-          const gy = (y / cellSize) | 0;
-          const seed = hashU(gx, gy, 503);
-          if (seed <= 0.32 + 0.45 * effectiveFront) {
-            const rx = gx * cellSize + 5 + Math.floor(hashU(gx, gy, 509) * (cellSize - 10));
-            const ry = gy * cellSize + 4 + Math.floor(hashU(gx, gy, 521) * (cellSize - 8));
-            const dx = x - rx;
-            const dy = y - ry;
-            const phase = (time * 1.15 + seed * 3.7) % 1.0;
-            // 3-stage 2.5D perspective-foreshortened pixel-art raindrop ripple (no 4x4 hollow cyan squares!)
-            if (phase < 0.20) {
-              // Stage 1: tiny 3-pixel impact splash crown
-              if ((dx === 0 && dy === 0) || (Math.abs(dx) === 1 && dy === -1)) {
-                col = preset.waterRamp[4];
-              }
-            } else if (phase < 0.52) {
-              // Stage 2: compact 5x3 horizontal oval ripple
-              if ((Math.abs(dx) <= 1 && Math.abs(dy) === 1) || (Math.abs(dx) === 2 && dy === 0)) {
-                col = preset.waterRamp[3];
-              }
-            } else if (phase < 0.80) {
-              // Stage 3: fading 7x3 outer horizontal water-sheen arcs
-              if ((Math.abs(dx) === 3 && dy === 0) || (Math.abs(dx) <= 1 && Math.abs(dy) === 1)) {
-                const arcCol = preset.waterRamp[3];
-                col = [
-                  Math.round(col[0] * 0.45 + arcCol[0] * 0.55),
-                  Math.round(col[1] * 0.45 + arcCol[1] * 0.55),
-                  Math.round(col[2] * 0.45 + arcCol[2] * 0.55),
-                  255,
-                ];
+        if (effectiveFront > 0.001) {
+          const x = idx % width;
+          const y = (idx / width) | 0;
+          const curR = (packed >>> 16) & UINT8_MAX;
+          const curG = (packed >>> 8) & UINT8_MAX;
+          const curB = packed & UINT8_MAX;
+          const baseWater = preset.waterRamp[1];
+          // Ramp deep rainy night reflection smoothly from 0% at frontProgress=0 to 70% at full rain
+          const wetTint = Math.min(1.0, effectiveFront * 2.5) * 0.70;
+          let col: Rgba = [
+            Math.round(curR * (1 - wetTint) + baseWater[0] * wetTint),
+            Math.round(curG * (1 - wetTint) + baseWater[1] * wetTint),
+            Math.round(curB * (1 - wetTint) + baseWater[2] * wetTint),
+            255,
+          ];
+          if (effectiveFront > 0.05 && coupling.shoreDistance[idx] >= 2.0) {
+            const cellSize = 18;
+            const gx = (x / cellSize) | 0;
+            const gy = (y / cellSize) | 0;
+            const seed = hashU(gx, gy, 503);
+            if (seed <= 0.32 + 0.45 * effectiveFront) {
+              const rx = gx * cellSize + 5 + Math.floor(hashU(gx, gy, 509) * (cellSize - 10));
+              const ry = gy * cellSize + 4 + Math.floor(hashU(gx, gy, 521) * (cellSize - 8));
+              const dx = x - rx;
+              const dy = y - ry;
+              const phase = (time * 1.15 + seed * 3.7) % 1.0;
+              // 3-stage 2.5D perspective-foreshortened pixel-art raindrop ripple (no 4x4 hollow cyan squares!)
+              if (phase < 0.20) {
+                // Stage 1: tiny 3-pixel impact splash crown
+                if ((dx === 0 && dy === 0) || (Math.abs(dx) === 1 && dy === -1)) {
+                  col = preset.waterRamp[4];
+                }
+              } else if (phase < 0.52) {
+                // Stage 2: compact 5x3 horizontal oval ripple
+                if ((Math.abs(dx) <= 1 && Math.abs(dy) === 1) || (Math.abs(dx) === 2 && dy === 0)) {
+                  col = preset.waterRamp[3];
+                }
+              } else if (phase < 0.80) {
+                // Stage 3: fading 7x3 outer horizontal water-sheen arcs
+                if ((Math.abs(dx) === 3 && dy === 0) || (Math.abs(dx) <= 1 && Math.abs(dy) === 1)) {
+                  const arcCol = preset.waterRamp[3];
+                  col = [
+                    Math.round(col[0] * 0.45 + arcCol[0] * 0.55),
+                    Math.round(col[1] * 0.45 + arcCol[1] * 0.55),
+                    Math.round(col[2] * 0.45 + arcCol[2] * 0.55),
+                    255,
+                  ];
+                }
               }
             }
           }
+          packed = packRgb(col);
         }
-        packed = packRgb(col);
-      } else if (st > 0 && effectiveFront > 0.001 && d < front) {
+      } else if (st > 0 && waterFrontProgress > 0.001 && d < front) {
         const curR = (packed >>> 16) & UINT8_MAX;
         const curG = (packed >>> 8) & UINT8_MAX;
         const curB = packed & UINT8_MAX;
@@ -371,7 +396,7 @@ export function evaluateSceneFrame(
           hasContinuousFrontRim &&
           Math.abs(d - front) < rimWidth &&
           d > 0.9 &&
-          effectiveFront < 0.97;
+          waterFrontProgress < 0.97;
         if (isFrontRim) {
           col = preset.rimColor;
         } else if (waterMode === WaterPhaseMode.MagmaCrust) {
@@ -407,28 +432,56 @@ export function evaluateSceneFrame(
             ];
           }
         } else if (hasContinuousFrontRim) {
-          if (
-            waterMode === WaterPhaseMode.StefanFreeze &&
-            bake.crackMap[idx] > 0 &&
-            (effectiveFront - 0.65) / 0.35 >= bake.crackMap[idx] / 250.0
-          ) {
-            col = preset.waterRamp[1];
+          if (waterMode === WaterPhaseMode.StefanFreeze) {
+            const isCrack =
+              bake.crackMap[idx] > 0 &&
+              waterFrontProgress >= 0.36 &&
+              (waterFrontProgress - 0.36) / 0.64 >= bake.crackMap[idx] / 250.0;
+            if (isCrack && toneIdx <= 2) {
+              const crackCol = preset.waterRamp[0];
+              col = [
+                Math.round(col[0] * 0.42 + crackCol[0] * 0.58),
+                Math.round(col[1] * 0.42 + crackCol[1] * 0.58),
+                Math.round(col[2] * 0.42 + crackCol[2] * 0.58),
+                255,
+              ];
+            } else if (bake.glareMap[idx] === 1 && toneIdx <= 2 && waterFrontProgress >= 0.22) {
+              // Periodic diagonal anisotropic ice-glare sheen bands across open frozen blue ice!
+              const glareAlpha = Math.min(0.46, 0.20 + 0.26 * waterFrontProgress);
+              const glareCol = preset.waterRamp[4];
+              col = [
+                Math.round(col[0] * (1 - glareAlpha) + glareCol[0] * glareAlpha),
+                Math.round(col[1] * (1 - glareAlpha) + glareCol[1] * glareAlpha),
+                Math.round(col[2] * (1 - glareAlpha) + glareCol[2] * glareAlpha),
+                255,
+              ];
+            }
+            // Keep painted water ripples subtly visible through blue ice (`18%`), while letting spreading
+            // shoreline/rock snow-creep (`toneIdx >= 3`) sit crisp and powdery on top (`8%` base)!
+            const reliefAlpha = toneIdx >= 4 ? 0.06 : toneIdx === 3 ? 0.12 : 0.20;
+            col = [
+              Math.round(col[0] * (1 - reliefAlpha) + curR * reliefAlpha),
+              Math.round(col[1] * (1 - reliefAlpha) + curG * reliefAlpha),
+              Math.round(col[2] * (1 - reliefAlpha) + curB * reliefAlpha),
+              255,
+            ];
+          } else {
+            if (st > 0 && st <= Math.max(0, effectiveStage - 1)) {
+              col = upCol;
+            }
+            // Preserve 20% of the artist's painted shoreline foam and depth ripples inside the water mat!
+            col = [
+              Math.round(col[0] * 0.80 + curR * 0.20),
+              Math.round(col[1] * 0.80 + curG * 0.20),
+              Math.round(col[2] * 0.80 + curB * 0.20),
+              255,
+            ];
           }
-          if (st > 0 && st <= Math.max(0, effectiveStage - 1)) {
-            col = upCol;
-          }
-          // Preserve 20% of the artist's painted shoreline foam and depth ripples inside the ice / stone!
-          col = [
-            Math.round(col[0] * 0.80 + curR * 0.20),
-            Math.round(col[1] * 0.80 + curG * 0.20),
-            Math.round(col[2] * 0.80 + curB * 0.20),
-            255,
-          ];
         }
 
         // Soft 2.4px shoreline & advancing-front transition blend so water never disconnects harshly from land or open water!
         const frontMargin = front - d;
-        if (hasContinuousFrontRim && frontMargin < 2.2 && effectiveFront < 0.96) {
+        if (hasContinuousFrontRim && frontMargin < 2.2 && waterFrontProgress < 0.96) {
           const blendT = Math.max(0.25, Math.min(1.0, (frontMargin + 0.4) / 2.6));
           col = [
             Math.round(curR * (1 - blendT) + col[0] * blendT),
@@ -438,28 +491,101 @@ export function evaluateSceneFrame(
           ];
         }
         packed = packRgb(col);
+      } else if (waterMode === WaterPhaseMode.DroughtRecession && effectiveFront > 0.01) {
+        // Blown desert silt turns remaining open water progressively murky/turbid ochre-olive,
+        // strongest near the receding sandy shoreline while preserving painted water wave highlights!
+        const curR = (packed >>> 16) & UINT8_MAX;
+        const curG = (packed >>> 8) & UINT8_MAX;
+        const curB = packed & UINT8_MAX;
+        const x = idx % width;
+        const y = (idx / width) | 0;
+        const shoreProx = Math.max(0, 1.0 - Math.max(0, d - front) / Math.max(8.0, maxD * 0.45));
+        const siltStreak = 0.5 + 0.5 * Math.sin(x * 0.16 + y * 0.10 + time * 0.35);
+        const turbidity = Math.min(
+          0.86,
+          effectiveFront * (0.64 + 0.24 * shoreProx + 0.08 * siltStreak),
+        );
+        // Turbid ochre-olive water target derived from sand waterRamp[0..1] + warm desert silt suspension
+        const siltDark = preset.waterRamp[0];
+        const siltMid = preset.waterRamp[1];
+        const curLum = (0.299 * curR + 0.587 * curG + 0.114 * curB) / 255;
+        const shade = 0.66 + 0.54 * curLum;
+        const targetR = Math.min(255, Math.round((siltDark[0] * 0.38 + siltMid[0] * 0.62 + 6) * shade));
+        const targetG = Math.min(255, Math.round((siltDark[1] * 0.38 + siltMid[1] * 0.62 + 8) * shade));
+        const targetB = Math.min(255, Math.round((siltDark[2] * 0.55 + siltMid[2] * 0.45) * shade));
+        packed = packRgb([
+          Math.round(curR * (1 - turbidity) + targetR * turbidity),
+          Math.round(curG * (1 - turbidity) + targetG * turbidity),
+          Math.round(curB * (1 - turbidity) + targetB * turbidity),
+          255,
+        ]);
+      } else if (waterMode === WaterPhaseMode.ShorelineMat && effectiveFront > 0.01) {
+        // Stagnant mossy forest-pond tint: remaining open water progressively deepens into murky
+        // dark teal-olive algae water, murkier near the moss-lined bank while keeping painted water depth!
+        const curR = (packed >>> 16) & UINT8_MAX;
+        const curG = (packed >>> 8) & UINT8_MAX;
+        const curB = packed & UINT8_MAX;
+        const x = idx % width;
+        const y = (idx / width) | 0;
+        const shoreProx = Math.max(0, 1.0 - Math.max(0, d - front) / Math.max(10.0, maxD * 0.50));
+        const algaeDrift =
+          0.5 +
+          0.5 *
+            Math.sin(x * 0.11 - y * 0.08 + Math.cos(x * 0.05 + y * 0.09) * 1.4 + time * 0.18);
+        const murk = Math.min(
+          0.84,
+          effectiveFront * (0.58 + 0.24 * shoreProx + 0.08 * algaeDrift),
+        );
+        const pondDeep = preset.waterRamp[0];
+        const pondMid = preset.waterRamp[1];
+        const pondMoss = preset.waterRamp[2];
+        const curLum = (0.299 * curR + 0.587 * curG + 0.114 * curB) / 255;
+        const shade = 0.72 + 0.56 * curLum;
+        const nearMix = 0.35 * shoreProx + 0.25 * algaeDrift;
+        const targetR = Math.min(
+          255,
+          Math.round((pondDeep[0] * 0.45 + pondMid[0] * (0.55 - nearMix) + pondMoss[0] * nearMix) * shade),
+        );
+        const targetG = Math.min(
+          255,
+          Math.round((pondDeep[1] * 0.40 + pondMid[1] * (0.60 - nearMix) + pondMoss[1] * nearMix) * shade),
+        );
+        const targetB = Math.min(
+          255,
+          Math.round((pondDeep[2] * 0.45 + pondMid[2] * (0.55 - nearMix) + pondMoss[2] * nearMix) * shade),
+        );
+        packed = packRgb([
+          Math.round(curR * (1 - murk) + targetR * murk),
+          Math.round(curG * (1 - murk) + targetG * murk),
+          Math.round(curB * (1 - murk) + targetB * murk),
+          255,
+        ]);
       }
-    } else if (st > 0 && bake.continuousRank[idx] < UINT8_MAX && effectiveAccum > 0.001) {
-      const isPyrolysisMode =
-        groundMode === GroundPhaseMode.PyrolysisWavefront ||
-        propMode === PropPhaseMode.UpwardPyrolysis;
-      const isPetrifyMode =
-        groundMode === GroundPhaseMode.GeodesicWavefront ||
-        propMode === PropPhaseMode.UpwardPetrify;
-      const isCryoMode = groundMode === GroundPhaseMode.CryoBlanket;
-      const isWetFilmMode =
-        groundMode === GroundPhaseMode.PorousWetFilm ||
-        propMode === PropPhaseMode.FresnelWetSheen;
-      const isMossMode =
-        groundMode === GroundPhaseMode.BryophyteCarpet ||
-        propMode === PropPhaseMode.EpiphyticMoss;
+    } else if (inPhaseMask && st > 0 && bake.continuousRank[idx] < UINT8_MAX && effectiveAccum > 0.001) {
+      const isPyrolysisMode = isGroundOrPath
+        ? groundMode === GroundPhaseMode.PyrolysisWavefront
+        : propMode === PropPhaseMode.UpwardPyrolysis;
+      const isPetrifyMode = isGroundOrPath
+        ? groundMode === GroundPhaseMode.GeodesicWavefront
+        : propMode === PropPhaseMode.UpwardPetrify;
+      const isCryoMode = isGroundOrPath
+        ? groundMode === GroundPhaseMode.CryoBlanket
+        : propMode === PropPhaseMode.TopBlanket;
+      const isWetFilmMode = isGroundOrPath
+        ? groundMode === GroundPhaseMode.PorousWetFilm
+        : propMode === PropPhaseMode.FresnelWetSheen;
+      const isMossMode = isGroundOrPath
+        ? groundMode === GroundPhaseMode.BryophyteCarpet
+        : propMode === PropPhaseMode.EpiphyticMoss;
 
+      // Keep crisp hard pixel-art pillow contours on 2.5D Props/Canopies in CryoBlanket (zero 4x4 checkerboard
+      // dither noise on small roof edges), while preserving gentle hoarfrost transitions on wide Ground/Path expanses.
       const frostBandWidth =
         isPyrolysisMode
           ? 0.075
           : isGroundOrPath
-            ? 0.14
-            : 0.1;
+            ? 0.062
+            : 0;
       const delta = effectiveAccum - rankNorm;
 
       if (delta >= 0) {
@@ -491,12 +617,11 @@ export function evaluateSceneFrame(
           scene.layeredCoupling &&
           isGroundOrPath
         ) {
-          const ao = coupling.contactAo[idx] + coupling.shelter[idx] * 0.35;
-          const minAllowedTone = effectiveAccum <= 0.55 ? 2 : 1;
-          if (ao > 0.36) {
-            toneIdx = Math.max(minAllowedTone, toneIdx - 2);
-          } else if (ao > 0.16) {
-            toneIdx = Math.max(minAllowedTone, toneIdx - 1);
+          // Soft pixel-art snow contact shadow (`Tone 2` cool lavender-blue) around tree trunks & wall bases,
+          // avoiding harsh muddy `Tone 1` blotches beside dark roots!
+          const ao = coupling.contactAo[idx] + coupling.shelter[idx] * 0.20;
+          if (ao > 0.24) {
+            toneIdx = Math.max(2, toneIdx - 1);
           }
         }
 
@@ -536,18 +661,25 @@ export function evaluateSceneFrame(
               255,
             ];
           } else {
-            // glowing ember sparks (toneIdx === 3) only stay hot near the advancing front (delta < 0.16), cooling to ash further back!
-            const effTone = toneIdx === 3 && delta > 0.16 ? 1 : toneIdx;
-            const baseCol = preset.overlayRamp[effTone];
-            col =
-              effTone === 3
-                ? baseCol
-                : [
-                    Math.round(baseCol[0] * 0.76 + curR * 0.24),
-                    Math.round(baseCol[1] * 0.76 + curG * 0.24),
-                    Math.round(baseCol[2] * 0.76 + curB * 0.24),
-                    255,
-                  ];
+            // Keep glowing crimson/orange smoldering ember coals (`toneIdx === 3`) visibly pulsing in charred
+            // crevices & fracture veins behind the flame front (instead of cooling to flat stone-like grey!)
+            const baseCol = preset.overlayRamp[toneIdx];
+            if (toneIdx === 3) {
+              const pulse = 0.72 + 0.28 * Math.sin(time * 3.8 + (idx % 97) * 0.35);
+              col = [
+                Math.min(255, Math.round(baseCol[0] * pulse + 22)),
+                Math.min(255, Math.round(baseCol[1] * pulse * 1.15)),
+                Math.min(255, Math.round(baseCol[2] * pulse)),
+                255,
+              ];
+            } else {
+              col = [
+                Math.round(baseCol[0] * 0.90 + curR * 0.10),
+                Math.round(baseCol[1] * 0.90 + curG * 0.10),
+                Math.round(baseCol[2] * 0.90 + curB * 0.10),
+                255,
+              ];
+            }
           }
         }
 
@@ -593,7 +725,7 @@ export function evaluateSceneFrame(
                   const ry = gy * cellSize + 5 + Math.floor(hashU(gx, gy, 619) * (cellSize - 10));
                   const dx = x - rx;
                   const dy = y - ry;
-                  const phase = (time * 1.2 + seed * 4.1) % 1.0;
+                  const phase = (time * 0.6 + seed * 4.1) % 1.0;
                   if (
                     (phase < 0.22 && dx === 0 && dy === 0) ||
                     (phase >= 0.22 && phase < 0.56 && Math.abs(dx) <= 2 && Math.abs(dx) >= 1 && dy === 0)
@@ -653,152 +785,217 @@ export function evaluateSceneFrame(
         const curB = packed & UINT8_MAX;
         const bandT = (delta + frostBandWidth) / frostBandWidth; // 0 at outer edge -> 1 right at ignition front
         if (isPyrolysisMode) {
-          // Pre-Char / Dehydration & Thermal Scorch Zone ahead of the flame front:
-          // Multiplicatively toasts & darkens the underlying albedo toward deep scorched umber ([28, 18, 16])!
+          // Pre-Char / Dehydration & Thermal Scorch Zone derived declaratively from `preset.overlayRamp[0]`
+          const charTarget = preset.overlayRamp[0];
           const charStrength = bandT * bandT * 0.78;
-          const fr = Math.round(curR * (1 - charStrength * 0.78) + 28 * charStrength * 0.35);
-          const fg = Math.round(curG * (1 - charStrength * 0.86) + 18 * charStrength * 0.35);
-          const fb = Math.round(curB * (1 - charStrength * 0.88) + 16 * charStrength * 0.35);
+          const fr = Math.round(curR * (1 - charStrength * 0.78) + charTarget[0] * charStrength * 0.45);
+          const fg = Math.round(curG * (1 - charStrength * 0.86) + charTarget[1] * charStrength * 0.45);
+          const fb = Math.round(curB * (1 - charStrength * 0.88) + charTarget[2] * charStrength * 0.45);
           packed = (fr << 16) | (fg << 8) | fb;
         } else {
-          const frostCol = preset.overlayRamp[2];
-          const frostAlpha = bandT * 0.58;
-          const fr = Math.round(curR * (1 - frostAlpha) + frostCol[0] * frostAlpha);
-          const fg = Math.round(curG * (1 - frostAlpha) + frostCol[1] * frostAlpha);
-          const fb = Math.round(curB * (1 - frostAlpha) + frostCol[2] * frostAlpha);
-          packed = (fr << 16) | (fg << 8) | fb;
+          // Organic aperiodic hoarfrost / powdery snow-crystal clusters (ZERO regular 4x4 Bayer chessboard grid!)
+          const x = idx % width;
+          const y = (idx / width) | 0;
+          const clumpN = smoothValueNoise2D(x / 3.4, y / 2.8, 701);
+          const grainN = hashU(x, y, 719);
+          const organicThresh = 0.68 * clumpN + 0.32 * grainN;
+          if (bandT * 0.94 > organicThresh) {
+            const frostCol = preset.overlayRamp[bandT > 0.62 ? 3 : 2];
+            const frostAlpha = bandT > 0.62 ? 0.72 : 0.44;
+            const fr = Math.round(curR * (1 - frostAlpha) + frostCol[0] * frostAlpha);
+            const fg = Math.round(curG * (1 - frostAlpha) + frostCol[1] * frostAlpha);
+            const fb = Math.round(curB * (1 - frostAlpha) + frostCol[2] * frostAlpha);
+            packed = (fr << 16) | (fg << 8) | fb;
+          }
         }
       }
     }
 
     const dstAt = idx * 4;
-    outData[dstAt] = (packed >>> 16) & UINT8_MAX;
-    outData[dstAt + 1] = (packed >>> 8) & UINT8_MAX;
-    outData[dstAt + 2] = packed & UINT8_MAX;
-    outData[dstAt + 3] = layer.pixels.data[dstAt + 3];
-    compPackedRgb[idx] = packed;
+    const srcR = (packed >>> 16) & UINT8_MAX;
+    const srcG = (packed >>> 8) & UINT8_MAX;
+    const srcB = packed & UINT8_MAX;
+    const srcA = layer.pixels.data[dstAt + 3];
+    const dstA = outData[dstAt + 3];
+
+    if (srcA >= UINT8_MAX || dstA === 0) {
+      outData[dstAt] = srcR;
+      outData[dstAt + 1] = srcG;
+      outData[dstAt + 2] = srcB;
+      outData[dstAt + 3] = srcA;
+      compPackedRgb[idx] = packed;
+    } else if (srcA > 0) {
+      // Standard straight-alpha Porter-Duff source-over compositing (never punches transparent holes in opaque layers!)
+      const sa = srcA / UINT8_MAX;
+      const da = dstA / UINT8_MAX;
+      const outA = sa + da * (1 - sa);
+      const outR =
+        dstA >= UINT8_MAX
+          ? Math.round(srcR * sa + outData[dstAt] * (1 - sa))
+          : Math.round((srcR * sa + outData[dstAt] * da * (1 - sa)) / outA);
+      const outG =
+        dstA >= UINT8_MAX
+          ? Math.round(srcG * sa + outData[dstAt + 1] * (1 - sa))
+          : Math.round((srcG * sa + outData[dstAt + 1] * da * (1 - sa)) / outA);
+      const outB =
+        dstA >= UINT8_MAX
+          ? Math.round(srcB * sa + outData[dstAt + 2] * (1 - sa))
+          : Math.round((srcB * sa + outData[dstAt + 2] * da * (1 - sa)) / outA);
+      outData[dstAt] = outR;
+      outData[dstAt + 1] = outG;
+      outData[dstAt + 2] = outB;
+      outData[dstAt + 3] = dstA >= UINT8_MAX ? UINT8_MAX : Math.round(outA * UINT8_MAX);
+      compPackedRgb[idx] = (outR << 16) | (outG << 8) | outB;
+    }
     compNx[idx] = layer.normalX[idx];
     compNy[idx] = layer.normalY[idx];
     compNz[idx] = layer.normalZ[idx];
   }
 
-  // Composite layers in Z-order and interleave depth-sorted 2.5D particles
-  for (let li = 0; li < layers.length; li++) {
-    const layer = layers[li];
-    const bake = bakes[li];
-    const gradedBase = gradedLayers[li];
-    if (!layer.visible) continue;
-
-    for (let i = 0; i < count; i++) {
-      if (!layer.foreground[i]) {
-        if (bake.extrudeKind[i] !== ExtrudeKind.None) {
-          writeExtrudePixel(layer, bake, i);
+  const drawParticle = (pt: EvaluatedParticle): void => {
+    if (preset.particleKind === ParticleKind.Rain) {
+      if (pt.size === 2) {
+        // Falling wind-angled raindrop streak tilted dynamically along `scene.windAngle` & `scene.windStrength`
+        // (strictly vertical when calm `windStrength <= 1e-4`!)
+        const effWind = scene.windStrength <= 1e-4 ? 0 : Math.min(1, scene.windStrength / 0.35);
+        const rainTiltX =
+          effWind <= 1e-4 ? 0 : Math.cos((scene.windAngle * Math.PI) / 180) * 0.65 * effWind;
+        for (let s = 0; s < 5; s++) {
+          const px = Math.round(pt.x + rainTiltX * s);
+          const py = pt.y - s;
+          if (px >= 0 && px < width && py >= 0 && py < height) {
+            const pIdx = py * width + px;
+            const pAt = pIdx * 4;
+            const alpha = 0.52 - s * 0.08;
+            const r = Math.round(outData[pAt] * (1 - alpha) + pt.color[0] * alpha);
+            const g = Math.round(outData[pAt + 1] * (1 - alpha) + pt.color[1] * alpha);
+            const b = Math.round(outData[pAt + 2] * (1 - alpha) + pt.color[2] * alpha);
+            outData[pAt] = r;
+            outData[pAt + 1] = g;
+            outData[pAt + 2] = b;
+            outData[pAt + 3] = 255;
+            compPackedRgb[pIdx] = (r << 16) | (g << 8) | b;
+          }
         }
       } else {
-        writeForegroundPixel(layer, gradedBase, bake, i);
+        // Landed raindrop impact micro-splash crown (2 droplets lifted left/right)
+        const splashOffsets = [
+          [0, 0],
+          [-1, -1],
+          [1, -1],
+        ] as const;
+        for (const [ox, oy] of splashOffsets) {
+          const px = pt.x + ox;
+          const py = pt.y + oy;
+          if (px >= 0 && px < width && py >= 0 && py < height) {
+            const pIdx = py * width + px;
+            const pAt = pIdx * 4;
+            const alpha = oy === 0 ? 0.65 : 0.45;
+            const r = Math.round(outData[pAt] * (1 - alpha) + pt.color[0] * alpha);
+            const g = Math.round(outData[pAt + 1] * (1 - alpha) + pt.color[1] * alpha);
+            const b = Math.round(outData[pAt + 2] * (1 - alpha) + pt.color[2] * alpha);
+            outData[pAt] = r;
+            outData[pAt + 1] = g;
+            outData[pAt + 2] = b;
+            outData[pAt + 3] = 255;
+            compPackedRgb[pIdx] = (r << 16) | (g << 8) | b;
+          }
+        }
       }
+      return;
     }
 
-    // Interleave depth-sorted 2.5D particles that sit immediately above this layer's Z plane
+    if (
+      (preset.particleKind === ParticleKind.Sakura ||
+        preset.particleKind === ParticleKind.AutumnLeaf) &&
+      pt.size === 2
+    ) {
+      // Pixel Composer `Node_MK_Fall` (`node_mk_fall.gml`) tumbling 2px oriented petal/leaf doublet
+      const orient = (pt.x + pt.y + Math.floor(time * 5.0)) % 3;
+      const leafDx = orient === 0 ? 1 : orient === 1 ? -1 : 1;
+      const leafDy = orient === 2 ? 0 : -1;
+      const tipPixels: readonly [number, number, Rgba][] = [
+        [pt.x, pt.y, pt.color],
+        [
+          pt.x + leafDx,
+          pt.y + leafDy,
+          [
+            Math.round(pt.color[0] * 0.84),
+            Math.round(pt.color[1] * 0.84),
+            Math.round(pt.color[2] * 0.84),
+            pt.color[3],
+          ],
+        ],
+      ];
+      for (const [px, py, lc] of tipPixels) {
+        if (px >= 0 && px < width && py >= 0 && py < height) {
+          const pIdx = py * width + px;
+          const pAt = pIdx * 4;
+          outData[pAt] = lc[0];
+          outData[pAt + 1] = lc[1];
+          outData[pAt + 2] = lc[2];
+          outData[pAt + 3] = lc[3];
+          compPackedRgb[pIdx] = packRgb(lc);
+        }
+      }
+      return;
+    }
+
+    for (let dy = 0; dy < pt.size; dy++) {
+      for (let dx = 0; dx < pt.size; dx++) {
+        const px = pt.x + dx;
+        const py = pt.y + dy;
+        if (px >= 0 && px < width && py >= 0 && py < height) {
+          const pIdx = py * width + px;
+          const pAt = pIdx * 4;
+          outData[pAt] = pt.color[0];
+          outData[pAt + 1] = pt.color[1];
+          outData[pAt + 2] = pt.color[2];
+          outData[pAt + 3] = pt.color[3];
+          compPackedRgb[pIdx] = packRgb(pt.color);
+        }
+      }
+    }
+  };
+
+  // Composite layers in true ascending zIndex order and interleave 2.5D particles by exact Z interval
+  // (`(-Infinity, firstZ)` before layer 0, `[curZ, nextZ)` between adjacent layers, `[lastZ, +Infinity)` on top).
+  const layerOrder = layers
+    .map((_, idx) => idx)
+    .sort((a, b) => layers[a].zIndex - layers[b].zIndex || a - b);
+
+  if (layerOrder.length === 0) {
+    for (const pt of particles) drawParticle(pt);
+  } else {
+    const firstZ = layers[layerOrder[0]].zIndex;
     for (const pt of particles) {
-      if (Math.floor(pt.zLayer) === layer.zIndex) {
-        if (preset.particleKind === ParticleKind.Rain) {
-          if (pt.size === 2) {
-            // Falling diagonal raindrop streak (5px slanted translucent line)
-            for (let s = 0; s < 5; s++) {
-              const px = pt.x + ((s + 1) >> 1);
-              const py = pt.y - s;
-              if (px >= 0 && px < width && py >= 0 && py < height) {
-                const pIdx = py * width + px;
-                const pAt = pIdx * 4;
-                const alpha = (0.52 - s * 0.08);
-                const r = Math.round(outData[pAt] * (1 - alpha) + pt.color[0] * alpha);
-                const g = Math.round(outData[pAt + 1] * (1 - alpha) + pt.color[1] * alpha);
-                const b = Math.round(outData[pAt + 2] * (1 - alpha) + pt.color[2] * alpha);
-                outData[pAt] = r;
-                outData[pAt + 1] = g;
-                outData[pAt + 2] = b;
-                outData[pAt + 3] = 255;
-                compPackedRgb[pIdx] = (r << 16) | (g << 8) | b;
-              }
+      if (pt.zLayer < firstZ) drawParticle(pt);
+    }
+
+    for (let oi = 0; oi < layerOrder.length; oi++) {
+      const li = layerOrder[oi];
+      const layer = layers[li];
+      const bake = bakes[li];
+      const gradedBase = gradedLayers[li];
+
+      if (layer.visible) {
+        for (let i = 0; i < count; i++) {
+          if (!layer.foreground[i]) {
+            if (bake.extrudeKind[i] !== ExtrudeKind.None) {
+              writeExtrudePixel(layer, bake, i);
             }
           } else {
-            // Landed raindrop impact micro-splash crown (2 droplets lifted left/right)
-            const splashOffsets = [
-              [0, 0],
-              [-1, -1],
-              [1, -1],
-            ] as const;
-            for (const [ox, oy] of splashOffsets) {
-              const px = pt.x + ox;
-              const py = pt.y + oy;
-              if (px >= 0 && px < width && py >= 0 && py < height) {
-                const pIdx = py * width + px;
-                const pAt = pIdx * 4;
-                const alpha = oy === 0 ? 0.65 : 0.45;
-                const r = Math.round(outData[pAt] * (1 - alpha) + pt.color[0] * alpha);
-                const g = Math.round(outData[pAt + 1] * (1 - alpha) + pt.color[1] * alpha);
-                const b = Math.round(outData[pAt + 2] * (1 - alpha) + pt.color[2] * alpha);
-                outData[pAt] = r;
-                outData[pAt + 1] = g;
-                outData[pAt + 2] = b;
-                outData[pAt + 3] = 255;
-                compPackedRgb[pIdx] = (r << 16) | (g << 8) | b;
-              }
-            }
+            writeForegroundPixel(layer, gradedBase, bake, i);
           }
-          continue;
         }
+      }
 
-        if (
-          (preset.particleKind === ParticleKind.Sakura ||
-            preset.particleKind === ParticleKind.AutumnLeaf) &&
-          pt.size === 2
-        ) {
-          // Pixel Composer `Node_MK_Fall` (`node_mk_fall.gml`) tumbling 2px oriented petal/leaf doublet
-          const orient = (pt.x + pt.y + Math.floor(time * 5.0)) % 3;
-          const leafDx = orient === 0 ? 1 : orient === 1 ? -1 : 1;
-          const leafDy = orient === 2 ? 0 : -1;
-          const tipPixels: readonly [number, number, Rgba][] = [
-            [pt.x, pt.y, pt.color],
-            [
-              pt.x + leafDx,
-              pt.y + leafDy,
-              [
-                Math.round(pt.color[0] * 0.84),
-                Math.round(pt.color[1] * 0.84),
-                Math.round(pt.color[2] * 0.84),
-                pt.color[3],
-              ],
-            ],
-          ];
-          for (const [px, py, lc] of tipPixels) {
-            if (px >= 0 && px < width && py >= 0 && py < height) {
-              const pIdx = py * width + px;
-              const pAt = pIdx * 4;
-              outData[pAt] = lc[0];
-              outData[pAt + 1] = lc[1];
-              outData[pAt + 2] = lc[2];
-              outData[pAt + 3] = lc[3];
-              compPackedRgb[pIdx] = packRgb(lc);
-            }
-          }
-          continue;
-        }
-
-        for (let dy = 0; dy < pt.size; dy++) {
-          for (let dx = 0; dx < pt.size; dx++) {
-            const px = pt.x + dx;
-            const py = pt.y + dy;
-            if (px >= 0 && px < width && py >= 0 && py < height) {
-              const pIdx = py * width + px;
-              const pAt = pIdx * 4;
-              outData[pAt] = pt.color[0];
-              outData[pAt + 1] = pt.color[1];
-              outData[pAt + 2] = pt.color[2];
-              outData[pAt + 3] = pt.color[3];
-              compPackedRgb[pIdx] = packRgb(pt.color);
-            }
+      const curZ = layer.zIndex;
+      const nextZ = oi + 1 < layerOrder.length ? layers[layerOrder[oi + 1]].zIndex : Infinity;
+      if (nextZ > curZ) {
+        for (const pt of particles) {
+          if (pt.zLayer >= curZ && pt.zLayer < nextZ) {
+            drawParticle(pt);
           }
         }
       }
@@ -809,8 +1006,11 @@ export function evaluateSceneFrame(
   const fireflyLights = particles.filter((p) => p.isLightSource);
   if (thermalSources.length > 0 || fireflyLights.length > 0) {
     const lightSignalAt = new Float32Array(count);
+    const hasCustomLightColor = thermalSources.some((src) => src.color !== undefined);
+    const lightSourceIdxAt = hasCustomLightColor ? new Int16Array(count).fill(-1) : null;
 
-    for (const src of thermalSources) {
+    for (let sIdx = 0; sIdx < thermalSources.length; sIdx++) {
+      const src = thermalSources[sIdx];
       const lRad = src.lightRadius ?? 56;
       if (lRad <= 0) continue;
       const maxR = Math.ceil(lRad * 1.2);
@@ -839,7 +1039,10 @@ export function evaluateSceneFrame(
             (compNx[i] * lx + compNy[i] * ly + compNz[i] * lz) / len,
           );
           const sig = (ndotl / (1.0 + distSq / attenDenom)) * intensity;
-          if (sig > lightSignalAt[i]) lightSignalAt[i] = sig;
+          if (sig > lightSignalAt[i]) {
+            lightSignalAt[i] = sig;
+            if (lightSourceIdxAt) lightSourceIdxAt[i] = sIdx;
+          }
         }
       }
     }
@@ -870,20 +1073,50 @@ export function evaluateSceneFrame(
             (compNx[i] * lx + compNy[i] * ly + compNz[i] * lz) / len,
           );
           const sig = (ndotl / (1.0 + distSq / attenDenom)) * 0.36;
-          if (sig > lightSignalAt[i]) lightSignalAt[i] = sig;
+          if (sig > lightSignalAt[i]) {
+            lightSignalAt[i] = sig;
+            if (lightSourceIdxAt) lightSourceIdxAt[i] = -1;
+          }
         }
       }
     }
+
+    const customLightOklab = hasCustomLightColor
+      ? thermalSources.map((src) =>
+          src.color ? rgbToOklab(src.color[0], src.color[1], src.color[2]) : null,
+        )
+      : null;
+    const bandGains = [0.16, 0.36, 0.62] as const;
 
     for (let i = 0; i < count; i++) {
       const sig = lightSignalAt[i];
       if (sig <= 0.14) continue;
       const band: 1 | 2 | 3 = sig > 0.58 ? 3 : sig > 0.32 ? 2 : 1;
-      const lit = lut.gradeLit(compPackedRgb[i], band);
+      const srcIdx = lightSourceIdxAt ? lightSourceIdxAt[i] : -1;
+      const customLab = customLightOklab && srcIdx >= 0 ? customLightOklab[srcIdx] : null;
       const at = i * 4;
-      outData[at] = (lit >>> 16) & UINT8_MAX;
-      outData[at + 1] = (lit >>> 8) & UINT8_MAX;
-      outData[at + 2] = lit & UINT8_MAX;
+      if (customLab) {
+        const packed = compPackedRgb[i];
+        const [sL, sa, sb] = rgbToOklab(
+          (packed >>> 16) & UINT8_MAX,
+          (packed >>> 8) & UINT8_MAX,
+          packed & UINT8_MAX,
+        );
+        const gain = bandGains[band - 1];
+        const litRgb = oklabToRgb(
+          clamp(sL + customLab[0] * gain * 0.28, 0, 1),
+          sa + customLab[1] * gain * 0.35,
+          sb + customLab[2] * gain * 0.35,
+        );
+        outData[at] = litRgb[0];
+        outData[at + 1] = litRgb[1];
+        outData[at + 2] = litRgb[2];
+      } else {
+        const lit = lut.gradeLit(compPackedRgb[i], band);
+        outData[at] = (lit >>> 16) & UINT8_MAX;
+        outData[at + 1] = (lit >>> 8) & UINT8_MAX;
+        outData[at + 2] = lit & UINT8_MAX;
+      }
     }
   }
 

@@ -3,6 +3,7 @@ import type { PixelBuffer, Point, Rgba } from "@xprite/lighter";
 export type { PixelBuffer, Point, Rgba };
 
 export enum LayerRole {
+  Backdrop = "backdrop",
   Ground = "ground",
   Water = "water",
   Path = "path",
@@ -10,6 +11,18 @@ export enum LayerRole {
   Prop = "prop",
   Canopy = "canopy",
   Auto = "auto",
+}
+
+/**
+ * Scene camera projection governing how cross-layer incident occlusion propagates:
+ * - `Auto`: infers `TopDown` when declared `Ground`/`Water` covers a full-canvas terrain plane, else `SideView`.
+ * - `SideView`: coplanar elevation view where screen `-Y` is vertical height `+Z` (unbounded parallel incident rays).
+ * - `TopDown`: oblique 2.5D map view where screen `Y` mixes ground-Y and height-Z (direct overlap + bounded 2.5D footprint shadows).
+ */
+export enum SceneProjection {
+  Auto = "auto",
+  SideView = "side-view",
+  TopDown = "top-down",
 }
 
 export enum PhasePresetId {
@@ -122,6 +135,8 @@ export interface PhaseOperatorsConfig {
   readonly enableTaperedDrips?: boolean;
   /** Enable staggered pixel fracture veins (`MK_Fracture` micro-operator) on petrified/charred surfaces. Default false. */
   readonly enableFractureVeins?: boolean;
+  /** Allow `erodeOnFinalStage` to also dissolve elevated path structures (e.g. bridges/piers). Default false. */
+  readonly erodeElevatedPaths?: boolean;
 }
 
 /** Bit flags packed into the B channel of the exported RGBA8 PhaseMap texture. */
@@ -141,6 +156,14 @@ export interface SceneLayerInput {
   readonly role?: LayerRole;
   readonly zIndex?: number;
   readonly visible?: boolean;
+  /** Optional explicit grounded contact hint (`true`: resting on ground, `false`: floating/airborne). */
+  readonly grounded?: boolean;
+  /** Optional per-layer custom painted-light azimuth override in degrees (0 = right, 90 = top, 135 = top-left). */
+  readonly paintedLightAngle?: number;
+  /** Optional per-layer painted-light influence in [0, 100] passed to `@xprite/lighter`. */
+  readonly paintedLightInfluence?: number;
+  /** Optional caller-declared per-pixel participation mask (`1` = active material, `0` = excluded/inert). */
+  readonly phaseMask?: Uint8Array;
   readonly pixels: PixelBuffer;
 }
 
@@ -164,6 +187,8 @@ export interface LayerGBuffer25D {
   readonly role: LayerRole;
   readonly zIndex: number;
   readonly visible: boolean;
+  readonly grounded?: boolean;
+  readonly phaseMask?: Uint8Array;
   readonly width: number;
   readonly height: number;
   readonly pixels: PixelBuffer;
@@ -173,13 +198,22 @@ export interface LayerGBuffer25D {
   readonly minLuminance: number;
   readonly maxLuminance: number;
   readonly luminanceRange: number;
+  /** Cached per-pixel Oklab `(L, a, b)` for foreground pixels (computed once in `reconstructLayerGBuffer25D`). */
+  readonly pixL: Float32Array;
+  readonly pixA: Float32Array;
+  readonly pixB: Float32Array;
   readonly labels: Int32Array;
   readonly clusters: readonly ClusterRegion[];
   readonly thinOutline: Uint8Array;
   readonly dominantOutlineColor: Rgba;
   readonly silhouetteDistance: Float32Array;
   readonly paintedLightSignal: Float32Array;
+  /** Auto-estimated painted-light azimuth from `@xprite/lighter` in degrees, or null when inconclusive. */
   readonly estimatedLightAngle: number | null;
+  /** Goodness-of-fit confidence in [0, 1] for `estimatedLightAngle` from `@xprite/lighter` (0 when unavailable). */
+  readonly estimatedLightFit: number;
+  /** Effective artwork light azimuth in degrees (explicit custom override ?? auto-estimated ?? scene consensus ?? null), independent of wind. */
+  readonly effectiveLightAngle: number | null;
   readonly heightField: Float32Array;
   readonly normalX: Float32Array;
   readonly normalY: Float32Array;
@@ -208,11 +242,24 @@ export interface CrossLayerCoupling {
   readonly contactAo: Float32Array;
   /** Trodden path suppression mask in [0, 1]. */
   readonly pathMask: Float32Array;
+  /** Combined solid ground occupancy mask (1 = LayerRole.Ground exists beneath). */
+  readonly groundMask: Uint8Array;
+  /** Geometric ground-surface support edge (1 = air above transitioning directly to solid ground below). */
+  readonly groundSupportEdge: Uint8Array;
   /** Combined water pixel occupancy mask (1 = water). */
   readonly waterMask: Uint8Array;
   /** Exact Euclidean distance from each water pixel to nearest outer shore OR inner WaterProp. */
   readonly shoreDistance: Float32Array;
   readonly maxShoreDistance: number;
+  /** Resolved scene projection used for cross-layer incident occlusion (`SideView` or `TopDown`). */
+  readonly projection: SceneProjection.SideView | SceneProjection.TopDown;
+  /** Per-layer directional incident occlusion in [0, 1] cast by strictly higher-Z solid layers (`Prop`/`Canopy`/`WaterProp`/`Path`). */
+  readonly layerIncidentOcclusion: readonly Float32Array[];
+  /**
+   * Cached O(W * H) SideView maximum solid occluder `zIndex` along the incoming precipitation ray (`-Infinity` when unobstructed).
+   * Null in `TopDown` projection or when coupling is disabled; reused across animation frames with zero per-frame allocation.
+   */
+  readonly sideViewMaxOccluderZ: Float64Array | null;
 }
 
 export interface GeometricAffinityWeights {
@@ -233,17 +280,21 @@ export interface GeometricAffinityWeights {
  * for adapting @xprite/phase across diverse pixel-art tilesets and art styles.
  */
 export interface PhaseSurfaceConfig {
-  /** Center roof / crown receiver depth ratio in [0.15, 0.95]. Default 0.55. */
+  /** Center wedge/dome/cap drape depth ratio in [0.15, 0.95]. Default 0.58. */
   readonly roofSlopeDepth?: number;
-  /** Lateral A-frame / dome eave droop ratio from center apex to side eaves in [0.0, 0.65]. Default 0.37. */
+  /** Lateral wedge/gable/dome eave droop ratio from crest to shoulders in [0.0, 0.65]. Default 0.36. */
   readonly gableArchSlope?: number;
+  /** Multi-tier internal shelf / bough cushion sensitivity in [0.0, 1.0]. Default 0.72. */
+  readonly tierSensitivity?: number;
   /** Component-local cel-shading band & crevice retention contrast in [0.0, 1.0]. Default 0.55. */
   readonly celBandContrast?: number;
+  /** Windward rough-flank snow clinging / rime multiplier in [0.0, 1.0]. Default 0.32. */
+  readonly sideCling?: number;
   /** Cliff/facade top cornice overhang, mid-wall boulder shelf support & basal bank in [0.0, 1.0]. Default 0.52. */
   readonly cliffDrape?: number;
   /** Ground micro-relief ridge-to-valley arrival contrast in [0.1, 0.9]. Default 0.48. */
   readonly microReliefWeight?: number;
-  /** Trodden path & bridge center resistance in [0.0, 1.0]. Default 0.54. */
+  /** Trodden path & paved road center resistance in [0.0, 1.0]. Default 0.54. */
   readonly roadClearance?: number;
 }
 
@@ -275,8 +326,30 @@ export interface PhasePresetConfig {
 
 export interface PhaseBakeOptions {
   readonly preset?: PhasePresetId | PhasePresetConfig;
-  /** Wind / directional azimuth in degrees (0 = right, 90 = up, 135 = top-left). */
+  /** Wind / incoming precipitation azimuth in degrees (0 = from right, 90 = straight down/calm, 135 = from top-left, 180 = from left). Default 135. */
   readonly windAngle?: number;
+  /**
+   * Dimensionless wind-to-gravity strength in [0, 1] controlling prevailing incoming precipitation bias,
+   * cross-layer shadow slant, windward shoulder/flank clinging, and particle drift.
+   * `0` = strict calm vertical fall; default `0.35` (natural breeze with diffuse turbulent scatter).
+   */
+  readonly windStrength?: number;
+  /**
+   * Dimensionless ambient turbulent scatter in [0, 1] controlling how diffuse vs collimated snowfall is.
+   * Higher values spread snow naturally across both windward and leeward slopes while prevailing wind
+   * acts as a smooth directional bias (like diffuse illumination). Default `0.68`.
+   */
+  readonly windScatter?: number;
+  /**
+   * Optional custom ground-truth painted light azimuth in degrees (0 = right, 90 = top, 135 = top-left),
+   * independent of `windAngle` and gravity. Passed directly to `@xprite/lighter` normal reconstruction and shading.
+   * When omitted, `@xprite/lighter` automatically estimates light direction from contour shading.
+   */
+  readonly paintedLightAngle?: number;
+  /** Optional painted-light influence in [0, 100] passed to `@xprite/lighter`. Default 60. */
+  readonly paintedLightInfluence?: number;
+  /** Scene projection convention for cross-layer incident visibility (`Auto` | `SideView` | `TopDown`). Default `Auto`. */
+  readonly projection?: SceneProjection;
   /** Enable cross-layer 2.5D shelter, contact AO, and inner-shoreline SDF coupling. Default true. */
   readonly layeredCoupling?: boolean;
   /** Enable sandpile repose sliding, valley bridging, outline-lifting extrusion, and overhang filaments. Default true. */
@@ -320,6 +393,7 @@ export interface ScenePhaseBake {
   readonly height: number;
   readonly preset: PhasePresetConfig;
   readonly windAngle: number;
+  readonly windStrength: number;
   readonly layeredCoupling: boolean;
   readonly toroidal: boolean;
   readonly layers: readonly LayerGBuffer25D[];

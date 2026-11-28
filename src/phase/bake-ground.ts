@@ -1,5 +1,5 @@
 import { exactEuclideanDistanceTransform } from "../base/edt.js";
-import { hashU } from "../base/hash.js";
+import { hashU, smoothValueNoise2D } from "../base/hash.js";
 import { boxMeanSeparable } from "../base/integral-image.js";
 import {
   GroundPhaseMode,
@@ -8,7 +8,11 @@ import {
   type LayerGBuffer25D,
   type PhasePresetConfig,
 } from "../base/types.js";
-import { rgbToOklab } from "../palette/oklab.js";
+import {
+  evaluateGeodesicWavefrontTau,
+  evaluatePyrolysisWavefrontBasis,
+  evaluatePyrolysisWavefrontTau,
+} from "./wavefront.js";
 
 const RAD_PER_DEGREE = Math.PI / 180;
 
@@ -27,7 +31,7 @@ export function analyzeGroundSurfaceIntrinsic(
   layer: LayerGBuffer25D,
   coupling: CrossLayerCoupling,
 ): GroundSurfaceIntrinsic {
-  const { width, height, foreground, pixels, paintedLightSignal } = layer;
+  const { width, height, foreground, paintedLightSignal, pixL, pixA, pixB } = layer;
   const count = width * height;
   const isVerticalCliffFace = new Uint8Array(count);
   const cliffTopDist = new Uint8Array(count);
@@ -47,11 +51,6 @@ export function analyzeGroundSurfaceIntrinsic(
     return { isVerticalCliffFace, cliffTopDist, cliffBotDist, distToWater };
   }
 
-  const data = pixels.data;
-  const pixL = new Float32Array(count);
-  const pixA = new Float32Array(count);
-  const pixB = new Float32Array(count);
-
   const BINS = 8;
   const binCounts = new Int32Array(BINS * BINS);
   const binSumL = new Float64Array(BINS * BINS);
@@ -60,17 +59,14 @@ export function analyzeGroundSurfaceIntrinsic(
   let bestBin = 0;
   let bestCount = -1;
 
+  let totalFlat = 0;
   for (let i = 0; i < count; i++) {
     if (!foreground[i]) continue;
-    const at = i * 4;
-    const [L, a, b] = rgbToOklab(data[at], data[at + 1], data[at + 2]);
-    pixL[i] = L;
-    pixA[i] = a;
-    pixB[i] = b;
+    const L = pixL[i];
+    const a = pixA[i];
+    const b = pixB[i];
 
-    const y = (i / width) | 0;
     if (
-      y >= height >> 2 &&
       !coupling.waterMask[i] &&
       coupling.pathMask[i] < 0.12 &&
       Math.abs(paintedLightSignal[i]) < 0.045
@@ -82,6 +78,7 @@ export function analyzeGroundSurfaceIntrinsic(
       binSumL[bIdx] += L;
       binSumA[bIdx] += a;
       binSumB[bIdx] += b;
+      totalFlat++;
       if (binCounts[bIdx] > bestCount) {
         bestCount = binCounts[bIdx];
         bestBin = bIdx;
@@ -89,9 +86,13 @@ export function analyzeGroundSurfaceIntrinsic(
     }
   }
 
+  // Dominant flat ground hue in Oklab (`bgL, bgA, bgB`):
+  // Secondary flat bright biomes (e.g. sand/plaza without a dark vertical face) are automatically
+  // rejected by `isShadedCliffFacade` below, while elevated stone plateaus of matching hue above a
+  // shaded stone cliff retain full vertical cliff-face detection!
   const bgL = bestCount > 0 ? binSumL[bestBin] / bestCount : 0.65;
-  const bgA = bestCount > 0 ? binSumA[bestBin] / bestCount : -0.06;
-  const bgB = bestCount > 0 ? binSumB[bestBin] / bestCount : 0.08;
+  const bgA = bestCount > 0 ? binSumA[bestBin] / bestCount : 0;
+  const bgB = bestCount > 0 ? binSumB[bestBin] / bestCount : 0;
 
   const isBaseTerrainAt = (idx: number): boolean => {
     const dL = pixL[idx] - bgL;
@@ -99,6 +100,12 @@ export function analyzeGroundSurfaceIntrinsic(
     const dB = pixB[idx] - bgB;
     return Math.sqrt(0.28 * dL * dL + dA * dA + dB * dB) <= 0.056;
   };
+
+  // Scale cliff detection bounds proportionally to scene resolution (works on 128px mini-maps through 512px+ scenes)
+  const minCliffH = Math.max(6, Math.round(height * 0.04));
+  const maxCliffH = Math.max(16, Math.round(height * 0.117));
+  const minCliffW = Math.max(14, Math.round(width * 0.07));
+  const baseProbeBelow = Math.max(6, Math.round(height * 0.04));
 
   for (let x = 0; x < width; x++) {
     let runStart = -1;
@@ -109,17 +116,20 @@ export function analyzeGroundSurfaceIntrinsic(
         if (runStart < 0) runStart = y;
       } else if (runStart >= 0) {
         const runLen = y - runStart;
-        if (runLen >= 11 && y < height - 6) {
+        if (runLen >= minCliffH && y < height - Math.max(4, minCliffH >> 1)) {
           let baseBelow = 0;
-          const checkEnd = Math.min(height, y + 10);
+          let baseBelowSumL = 0;
+          const checkEnd = Math.min(height, y + baseProbeBelow);
           for (let gy = y; gy < checkEnd; gy++) {
             const gi = gy * width + x;
             if (foreground[gi] && isBaseTerrainAt(gi)) {
               baseBelow++;
+              baseBelowSumL += pixL[gi];
             }
           }
           if (baseBelow >= 2) {
-            const wallTop = Math.max(runStart + 2, y - 30);
+            const localBaseL = baseBelowSumL / baseBelow;
+            const wallTop = Math.max(runStart + 2, y - maxCliffH);
             let minWallL = 1.0;
             let sumWallL = 0;
             let wallCnt = 0;
@@ -129,9 +139,9 @@ export function analyzeGroundSurfaceIntrinsic(
               sumWallL += wl;
               wallCnt++;
             }
-            const meanWallL = wallCnt > 0 ? sumWallL / wallCnt : bgL;
+            const meanWallL = wallCnt > 0 ? sumWallL / wallCnt : localBaseL;
             const isShadedCliffFacade =
-              minWallL < bgL - 0.08 && meanWallL < bgL - 0.045;
+              minWallL < localBaseL - 0.08 && meanWallL < localBaseL - 0.045;
             if (isShadedCliffFacade) {
               for (let wy = wallTop; wy < y; wy++) {
                 const wi = wy * width + x;
@@ -199,7 +209,7 @@ export function analyzeGroundSurfaceIntrinsic(
         queue[tail++] = curr + width;
       }
     }
-    if (maxX - minX + 1 < 26) {
+    if (maxX - minX + 1 < minCliffW) {
       for (let k = 0; k < tail; k++) {
         isVerticalCliffFace[queue[k]] = 0;
       }
@@ -223,6 +233,7 @@ export function bakeGroundOrPathLayer(
   layer: LayerGBuffer25D,
   intrinsic: GroundSurfaceIntrinsic,
   coupling: CrossLayerCoupling,
+  incidentOcclusion: Float32Array,
   preset: PhasePresetConfig,
   windAngleDeg: number,
   macroDrift: Float32Array,
@@ -255,73 +266,84 @@ export function bakeGroundOrPathLayer(
   const wRad = windAngleDeg * RAD_PER_DEGREE;
   const wx = Math.cos(wRad);
   const wy = Math.sin(wRad);
+  // Gentle resolution-proportional spatial scale (1.0 at 352x256, adapts naturally across 64px..1024px canvases)
+  const sceneScale = Math.max(0.6, Math.min(2.2, Math.sqrt((width * height) / (352 * 256))));
+  const macroBoxR = Math.max(2, Math.min(8, Math.round(4 * sceneScale)));
 
   // Two-pass box mean over macroDrift upgrades the single-pass box noise into a C^2 cubic-B-spline
   // Gaussian field with zero pixel-to-pixel step jumps and zero square-window artifacts!
   const smoothMacro = boxMeanSeparable(
-    boxMeanSeparable(macroDrift, width, height, 4),
+    boxMeanSeparable(macroDrift, width, height, macroBoxR),
     width,
     height,
-    4,
+    macroBoxR,
   );
-  const smoothRelief = boxMeanSeparable(paintedLightSignal, width, height, 2);
 
   for (let y = 0; y < height; y++) {
     const row = y * width;
     for (let x = 0; x < width; x++) {
       const i = row + x;
-      // Never skip over-water bridges/piers on LayerRole.Path (e.g. Tiny Swords wooden bridge L2 over ocean L0)!
-      // Only skip Ground pixels that are underneath an exposed Water layer.
       if (!foreground[i] || (layer.role === LayerRole.Ground && coupling.waterMask[i])) continue;
+      if (layer.phaseMask && !layer.phaseMask[i]) continue;
+      // Block falling/incident surface deposits directly underneath higher-Z solid occluders
+      const isWavefrontGround =
+        groundMode === GroundPhaseMode.GeodesicWavefront ||
+        groundMode === GroundPhaseMode.PyrolysisWavefront ||
+        groundMode === GroundPhaseMode.BryophyteCarpet;
+      if (!isWavefrontGround && incidentOcclusion[i] >= 0.75) continue;
 
-      const isOverWaterBridge = layer.role === LayerRole.Path && coupling.waterMask[i] === 1;
       const normL = Math.max(0, Math.min(0.999, (luminance[i] - minLuminance) / luminanceRange));
-      // On over-water wooden bridges, preserve the dark 1px wood plank seams and dark railing outlines!
-      if (isOverWaterBridge && (layer.thinOutline[i] || normL < 0.24)) continue;
-
       const microRelief = Math.max(0, Math.min(1, 0.54 + paintedLightSignal[i] * 3.8));
       const driftWave = Math.max(
         0,
         Math.min(1, 0.5 + 0.22 * macroDrift[i] + 0.14 * medDrift[i] + 0.06 * jitter[i]),
       );
 
+      // Organic noise-modulated cliff rim/base transition bands (never hard constant-Y stripes!)
+      const cliffTopBand = 1.8 + 2.0 * driftWave;
+      const cliffBotBand = 1.0 + 1.8 * driftWave;
+
       let cliffPenalty = 0;
       if (isVerticalCliffFace[i]) {
         const dTop = cliffTopDist[i];
         const dBot = cliffBotDist[i];
         const drapeScale = 0.35 + 1.25 * cliffDrape;
+        // Protruding top stone rims carry deeper snow cornices while dark vertical seams stay crisp!
         const overhangDepth =
-          (3.2 + 4.8 * driftWave + 2.2 * (1.0 - microRelief) + 1.4 * jitter[i]) * drapeScale;
+          (3.0 + 4.4 * driftWave + 2.6 * microRelief + 1.2 * jitter[i]) * drapeScale;
         const topFactor = Math.max(
           0,
           Math.min(1, (dTop - overhangDepth * 0.35) / Math.max(1.2, overhangDepth * 0.65)),
         );
         const bankHeight =
-          (1.8 + 3.6 * driftWave + 1.6 * microRelief + 1.1 * jitter[i]) * drapeScale;
+          (1.8 + 3.4 * driftWave + 1.8 * microRelief + 1.0 * jitter[i]) * drapeScale;
         const botFactor = Math.max(
           0,
           Math.min(1, (dBot - bankHeight * 0.32) / Math.max(1.2, bankHeight * 0.68)),
         );
         const wallExposure = topFactor * botFactor;
 
-        const shelfSupport =
-          Math.max(
-            0,
-            Math.min(
-              1.0,
-              Math.max(0, normL - 0.59) * 2.8 + Math.max(0, microRelief - 0.55) * 2.2,
-            ),
-          ) * Math.min(1.3, drapeScale);
-        cliffPenalty = wallExposure * Math.max(0.18, 0.76 - 0.48 * shelfSupport);
+        // Protruding rock ledges/bosses on vertical cliff facades (`paintedLightSignal > 0`, raised `microRelief`)
+        // catch snow early during transition, while recessed shadowed vertical stone faces & dark crevices hold off!
+        const localProtrusion = Math.max(
+          0,
+          Math.min(
+            1.0,
+            Math.max(0, paintedLightSignal[i] - 0.015) * 5.2 +
+              Math.max(0, microRelief - 0.56) * 2.4 +
+              Math.max(0, normL - 0.56) * 1.6,
+          ),
+        );
+        const shelfSupport = Math.min(1.0, localProtrusion * Math.min(1.35, drapeScale));
+        const creviceHold =
+          paintedLightSignal[i] < -0.025 || layer.thinOutline[i] === 1 ? 0.14 : 0;
+        cliffPenalty = wallExposure * Math.max(0.05, 0.78 - 0.73 * shelfSupport + creviceHold);
       }
 
       const sh = coupling.shelter[i];
       const ao = coupling.contactAo[i];
-      // Over-water wooden bridges behave like an elevated walkway: railings & plank edges (low pathMask)
-      // catch snow, moss, sand, and ash, while the trodden center planks stay partially clear!
-      const path = isOverWaterBridge
-        ? Math.max(0.18, coupling.pathMask[i] * 0.72)
-        : layer.role === LayerRole.Path
+      const path =
+        layer.role === LayerRole.Path
           ? Math.max(0.28, coupling.pathMask[i])
           : coupling.pathMask[i];
 
@@ -343,7 +365,7 @@ export function bakeGroundOrPathLayer(
         // Litter trap affinity: highest near tree/building wind shadows, contact AO, road gutters, pond banks, and cliff bases
         const roadGutter = path > 0.05 && path < 0.65 ? 0.34 : path >= 0.65 ? -0.28 * roadClearance : 0;
         const cliffFootTrap = isVerticalCliffFace[i] && cliffBotDist[i] <= 3 ? 0.45 : 0;
-        const nearShore = coupling.shoreDistance[i] < 12 ? (1.0 - coupling.shoreDistance[i] / 12.0) * 0.28 : 0;
+        const nearShore = distToWater[i] < 12 ? (1.0 - distToWater[i] / 12.0) * 0.28 : 0;
         const eddyTrap =
           0.65 * Math.min(1.0, sh * 1.4) +
           0.75 * ao +
@@ -394,38 +416,44 @@ export function bakeGroundOrPathLayer(
       // -----------------------------------------------------------------------
       if (groundMode === GroundPhaseMode.PorousWetFilm) {
         if (isVerticalCliffFace[i]) {
-          if (cliffTopDist[i] <= 2 && microRelief >= 0.52) {
-            continuousRank[i] = 70;
+          if (cliffTopDist[i] <= cliffTopBand * 0.72 && microRelief >= 0.52) {
+            const rankTau = 0.24 + (1.0 - microRelief) * 0.26 + (1.0 - driftWave) * 0.14;
+            continuousRank[i] = Math.max(1, Math.min(254, Math.round(rankTau * 254)));
             stageMap[i] = 2;
-            toneMap[i] = cliffTopDist[i] === 0 ? 4 : 3;
-          } else if (cliffBotDist[i] <= 2 || microRelief < 0.40) {
-            continuousRank[i] = 90;
+            toneMap[i] = microRelief >= 0.62 ? 4 : 3;
+          } else if (cliffBotDist[i] <= cliffBotBand || microRelief < 0.40) {
+            const rankTau = 0.30 + microRelief * 0.24 + (1.0 - driftWave) * 0.14;
+            continuousRank[i] = Math.max(1, Math.min(254, Math.round(rankTau * 254)));
             stageMap[i] = 2;
             toneMap[i] = 0; // Wet darkened cliff crevice / base
           }
           continue;
         }
 
-        // Concave tile/turf micro-grooves & smooth road/plaza basins collect a borderless sky-reflection water film
-        const grooveDepth = Math.max(0, 0.52 - microRelief) * (0.9 + 0.8 * microReliefWeight);
-        const basinMod = Math.max(0, -smoothMacro[i] * 0.25) + (path > 0.12 ? 0.18 : 0);
-        const wetPoolScore = grooveDepth + basinMod - sh * 0.25;
+        // Compact localized rain puddles scaled smoothly with scene resolution + concave stone mortar grooves
+        const puddlePocket = smoothValueNoise2D(x / (17 * sceneScale), y / (14 * sceneScale), 223 + salt);
+        const puddleDetail = smoothValueNoise2D(x / (8.5 * sceneScale), y / (7.5 * sceneScale), 241 + salt);
+        const pocketDepth = Math.max(0, (0.72 * puddlePocket + 0.28 * puddleDetail) - 0.58) * 1.15;
+        const grooveDepth = Math.max(0, 0.48 - microRelief) * (0.65 + 0.55 * microReliefWeight);
+        const pathPocketBonus = path > 0.12 && pocketDepth > 0.04 ? 0.08 : 0;
+        const wetPoolScore = pocketDepth + grooveDepth * 0.72 + pathPocketBonus - sh * 0.28;
 
         if (microRelief >= 0.56 && (path > 0.1 || smoothMacro[i] > -0.25)) {
           // Raised cobblestone faces & wet grass tips catch a subtle Fresnel wet specular sheen (Tone 3..4)
           const sheenStrength = Math.min(1.0, (microRelief - 0.56) * 3.2 + (path > 0.15 ? 0.25 : 0));
-          const clampedTau = Math.max(0.12, Math.min(0.92, 0.78 - sheenStrength * 0.55));
+          const clampedTau = Math.max(0.24, Math.min(0.96, 0.94 - sheenStrength * 0.58));
           continuousRank[i] = Math.max(1, Math.min(254, Math.round(clampedTau * 254)));
-          stageMap[i] = clampedTau <= 0.32 ? 3 : 2;
+          stageMap[i] = clampedTau <= 0.44 ? 3 : 2;
           toneMap[i] = microRelief >= 0.66 && path > 0.15 ? 4 : 3;
-        } else if (wetPoolScore >= 0.14) {
-          // Natural micro-relief water film in cobblestone grooves, road hollows & wet turf depressions (no dark ring!)
-          const depthNorm = Math.min(1.0, (wetPoolScore - 0.14) / 0.34);
-          const clampedTau = Math.max(0.06, Math.min(0.92, 0.82 - depthNorm * 0.68));
+        } else if (wetPoolScore >= 0.20) {
+          // Compact borderless rain puddles & cobblestone mortar water film
+          // Puddles build gradually across the progress slider (~50% slower early expansion)
+          const depthNorm = Math.min(1.0, (wetPoolScore - 0.20) / 0.26);
+          const clampedTau = Math.max(0.22, Math.min(0.98, 0.98 - depthNorm * 0.72));
           continuousRank[i] = Math.max(1, Math.min(254, Math.round(clampedTau * 254)));
           stageMap[i] =
-            clampedTau <= 0.26 ? 4 : clampedTau <= 0.48 ? 3 : clampedTau <= 0.72 ? 2 : 1;
-          toneMap[i] = depthNorm >= 0.52 ? 2 : 1;
+            clampedTau <= 0.36 ? 4 : clampedTau <= 0.58 ? 3 : clampedTau <= 0.78 ? 2 : 1;
+          toneMap[i] = depthNorm >= 0.48 ? 2 : 1;
         }
         continue;
       }
@@ -439,7 +467,7 @@ export function bakeGroundOrPathLayer(
       // -----------------------------------------------------------------------
       if (groundMode === GroundPhaseMode.BryophyteCarpet) {
         const shoreBonus =
-          !isOverWaterBridge && distToWater[i] < 16
+          layer.role === LayerRole.Ground && distToWater[i] < 16
             ? (1.0 - distToWater[i] / 16.0) * 0.24
             : 0;
         // Subtle +0.10 affinity near walls/trees so moss blends seamlessly across the meadow without forming a circular ring under trees!
@@ -482,9 +510,9 @@ export function bakeGroundOrPathLayer(
           (Math.abs(paintedLightSignal[i]) < 0.004 ? 0.06 : 0);
         if (isVerticalCliffFace[i]) {
           toneMap[i] =
-            cliffTopDist[i] <= 3 && microRelief >= 0.44
+            cliffTopDist[i] <= cliffTopBand && microRelief >= 0.44
               ? 4
-              : microRelief >= 0.52 || cliffBotDist[i] <= 2
+              : microRelief >= 0.52 || cliffBotDist[i] <= cliffBotBand
                 ? 3
                 : 2;
         } else if (ao > 0.42 || (path > 0.12 && microRelief < 0.44)) {
@@ -507,7 +535,7 @@ export function bakeGroundOrPathLayer(
       // -----------------------------------------------------------------------
       if (groundMode === GroundPhaseMode.AeolianSand) {
         const shoreBank =
-          distToWater[i] < 16
+          layer.role === LayerRole.Ground && distToWater[i] < 16
             ? (1.0 - distToWater[i] / 16.0) * 0.26
             : 0;
         const leewardTrap = Math.min(0.38, ao * 0.55 + sh * 0.28 + shoreBank);
@@ -543,9 +571,9 @@ export function bakeGroundOrPathLayer(
           (Math.abs(paintedLightSignal[i]) < 0.004 ? 0.06 : 0);
 
         if (isVerticalCliffFace[i]) {
-          if (cliffTopDist[i] <= 3 && microRelief >= 0.44) {
+          if (cliffTopDist[i] <= cliffTopBand && microRelief >= 0.44) {
             toneMap[i] = 4;
-          } else if (microRelief >= 0.52 || cliffBotDist[i] <= 2) {
+          } else if (microRelief >= 0.52 || cliffBotDist[i] <= cliffBotBand) {
             toneMap[i] = 3;
           } else {
             toneMap[i] = 2;
@@ -577,11 +605,11 @@ export function bakeGroundOrPathLayer(
           Math.sin(x * 0.095 - y * 0.075 + smoothMacro[i] * 0.85) * 0.65 +
             Math.cos(x * 0.065 + y * 0.105 - smoothMacro[i] * 0.75) * 0.55,
         );
-        // Never treat an elevated over-water wooden bridge as underground lava bank!
-        const inLavaShoreRim = !isOverWaterBridge && !isVerticalCliffFace[i] && dWater <= 6.5;
+        const inLavaShoreRim =
+          layer.role === LayerRole.Ground && !isVerticalCliffFace[i] && dWater <= 5.5 + smoothMacro[i] * 2.5;
         const radialTaper = Math.max(0, 1.0 - dWater / 26.0);
         const inRadiatingMagmaFault =
-          !isOverWaterBridge &&
+          layer.role === LayerRole.Ground &&
           !isVerticalCliffFace[i] &&
           path < 0.20 &&
           dWater <= 26.0 &&
@@ -613,7 +641,7 @@ export function bakeGroundOrPathLayer(
         const effectiveAshRelief =
           microRelief + 0.18 * smoothMacro[i] - (Math.abs(paintedLightSignal[i]) < 0.004 ? 0.07 : 0);
         if (isVerticalCliffFace[i]) {
-          toneMap[i] = cliffTopDist[i] <= 3 && microRelief >= 0.44 ? 3 : microRelief >= 0.54 ? 2 : 1;
+          toneMap[i] = cliffTopDist[i] <= cliffTopBand && microRelief >= 0.44 ? 3 : microRelief >= 0.54 ? 2 : 1;
         } else if (ao > 0.38) {
           toneMap[i] = 0; // Deep charcoal soot in structural contact shadow
         } else if (effectiveAshRelief >= 0.49) {
@@ -628,82 +656,121 @@ export function bakeGroundOrPathLayer(
 
       // -----------------------------------------------------------------------
       // Phenomenon 7: 2D Spatial Geodesic & Combustion Wavefront (`GeodesicWavefront` & `PyrolysisWavefront`)
-      // Propagates along the wind vector (from upwind edge to downwind edge) with C^2-smooth FBM flame-tongue
-      // warping (zero boxy single-pass box noise!), enhanced with Pixel Composer `MK_Fracture` staggered cell seams.
+      // - `GeodesicWavefront` (Petrification): Radial crystalline mineral wavefront expanding from a focal
+      //   origin into pale chiselled marble/limestone with carved stone fracture joints.
+      // - `PyrolysisWavefront` (Ember Dissolve): Wind-driven wildfire sweep mapped into [0.03..0.72] so
+      //   dragging progress to 100% completely engulfs & chars every corner (including bridges!) with glowing embers.
       // -----------------------------------------------------------------------
       if (
         groundMode === GroundPhaseMode.GeodesicWavefront ||
         groundMode === GroundPhaseMode.PyrolysisWavefront
       ) {
-        // Screen wind propagation direction: at windAngle=135 deg, (-wx, wy) = (+0.707, +0.707) sweeps top-left -> bottom-right!
-        const dirX = -wx;
-        const dirY = wy;
         const normX = (x / Math.max(1, width - 1)) - 0.5;
         const normY = (y / Math.max(1, height - 1)) - 0.5;
-        const alongSweep = normX * dirX + normY * dirY + 0.5; // 0 at upwind corner, 1 at downwind corner
-        const crossSweep = -normX * dirY + normY * dirX;
-
-        // Monotonic C^2-smooth flame/mineral tongue perturbation (small amplitude prevents disconnected floating islands/donuts!)
-        const fbmWarp =
-          0.042 * smoothMacro[i] +
-          0.032 * Math.sin(crossSweep * 7.5 + smoothMacro[i] * 0.65) +
-          0.016 * Math.cos(alongSweep * 11.0 - crossSweep * 6.0);
-
-        const clampedTau = Math.max(
-          0.04,
-          Math.min(
-            0.96,
-            0.08 +
-              0.82 * alongSweep +
-              fbmWarp -
-              0.025 * (1.0 - microRelief) * microReliefWeight,
-          ),
-        );
+        let clampedTau: number;
+        if (groundMode === GroundPhaseMode.GeodesicWavefront) {
+          // Ground petrification nucleates early beneath standing object footprints (`ao`) & cliff bases
+          // and expands smoothly so stone visibly spreads across the floor and climbs UP every object's feet!
+          const footprintSeed = Math.min(0.24, ao * 0.32 + (isVerticalCliffFace[i] ? 0.06 : 0));
+          const { angle } = evaluateGeodesicWavefrontTau({
+            normX,
+            normY,
+            wx,
+            wy,
+            distScale: 0.85,
+            baseOffset: 0.08,
+            distWeight: 0.56,
+            extraTerm: 0,
+            minTau: 0.03,
+            maxTau: 0.76,
+          });
+          const crystalWarp =
+            0.036 * Math.cos(angle * 6.0 + salt * 0.7) +
+            0.034 * smoothMacro[i] -
+            0.022 * (1.0 - microRelief) * microReliefWeight;
+          clampedTau = evaluateGeodesicWavefrontTau({
+            normX,
+            normY,
+            wx,
+            wy,
+            distScale: 0.85,
+            baseOffset: 0.08,
+            distWeight: 0.56,
+            extraTerm: -footprintSeed + crystalWarp,
+            minTau: 0.03,
+            maxTau: 0.76,
+          }).tau;
+        } else {
+          const { alongSweep, crossSweep } = evaluatePyrolysisWavefrontBasis(normX, normY, wx, wy);
+          const fbmWarp =
+            0.036 * smoothMacro[i] +
+            0.028 * Math.sin(crossSweep * 7.5 + smoothMacro[i] * 0.65) +
+            0.014 * Math.cos(alongSweep * 11.0 - crossSweep * 6.0);
+          clampedTau = evaluatePyrolysisWavefrontTau({
+            normX,
+            normY,
+            wx,
+            wy,
+            extraTerm: fbmWarp - 0.020 * (1.0 - microRelief) * microReliefWeight,
+            minTau: 0.03,
+            maxTau: 0.72,
+          });
+        }
         continuousRank[i] = Math.max(1, Math.min(254, Math.round(clampedTau * 254)));
         stageMap[i] =
-          clampedTau <= 0.26 ? 1 : clampedTau <= 0.50 ? 2 : clampedTau <= 0.74 ? 3 : 4;
+          clampedTau <= 0.22 ? 1 : clampedTau <= 0.42 ? 2 : clampedTau <= 0.62 ? 3 : 4;
 
-        // Pixel Composer `sh_mk_fracture.fsh` staggered brick/stone fracture seam check (`cellID` with `brickShift`)
-        const rowCell = (y / 7) | 0;
-        const brickShift = (rowCell & 1) * 5;
-        const colCell = ((x + brickShift) / 10) | 0;
+        // Organic rotated isotropic mineral/ember fracture veins (zero axis-aligned brick grid lines!)
+        const crackScale = 11.5 * sceneScale;
+        const crack1 = Math.abs(
+          smoothValueNoise2D(
+            (x * 0.88 + y * 0.47) / crackScale,
+            (-x * 0.47 + y * 0.88) / crackScale,
+            811 + salt,
+          ) - 0.5,
+        );
+        const crack2 = Math.abs(
+          smoothValueNoise2D(
+            (x * 0.83 - y * 0.56) / (crackScale * 0.82),
+            (x * 0.56 + y * 0.83) / (crackScale * 0.82),
+            823 + salt,
+          ) - 0.5,
+        );
         const isFractureSeam =
           enableFractureVeins &&
-          microRelief < 0.46 &&
-          (((x + brickShift) % 10 === 0 && hashU(colCell, rowCell, 811 + salt) < 0.28) ||
-            (y % 7 === 0 && hashU(colCell, rowCell, 823 + salt) < 0.24));
+          microRelief < 0.48 &&
+          (crack1 < 0.032 || crack2 < 0.028);
 
         if (groundMode === GroundPhaseMode.GeodesicWavefront) {
-          // 5-tone chiselled stone relief preserving grass/cobble/cliff detail + subtle `MK_Fracture` mineral seams
+          // 5-tone bright pale chiselled marble/limestone relief preserving grass/cobble/cliff detail + carved seams
           if (
             isFractureSeam ||
-            microRelief < 0.26 ||
-            (isVerticalCliffFace[i] && microRelief < 0.36)
+            microRelief < 0.24 ||
+            (isVerticalCliffFace[i] && microRelief < 0.34)
           ) {
             toneMap[i] = 0; // Deep carved joint / mineral fracture seam
-          } else if (isVerticalCliffFace[i] || microRelief < 0.40) {
+          } else if (isVerticalCliffFace[i] || microRelief < 0.38) {
             toneMap[i] = 1; // Shadowed stone relief
-          } else if (microRelief < 0.52) {
-            toneMap[i] = 2; // Mid weathered limestone
-          } else if (microRelief < 0.64) {
-            toneMap[i] = 3; // Lit marble face
+          } else if (microRelief < 0.50) {
+            toneMap[i] = 2; // Mid pale limestone
+          } else if (microRelief < 0.62) {
+            toneMap[i] = 3; // Bright alabaster marble face
           } else {
-            toneMap[i] = 4; // Chiselled specular stone highlight
+            toneMap[i] = 4; // Chiselled specular marble highlight
           }
         } else {
-          // Post-combustion 3D scorched charcoal & wood-ash bed (Tone 0..2) with sparse glowing ember sparks in crevices (Tone 3)
+          // Post-combustion 3D blackened charcoal & smoldering glowing ember veins (Tone 3 stays glowing in crevices!)
           const isEmberSpark =
-            !isVerticalCliffFace[i] &&
-            (isFractureSeam ||
-              (microRelief < 0.38 && hashU(x >> 1, y >> 1, 733 + salt) < 0.14));
+            isFractureSeam ||
+            (microRelief < 0.42 && hashU(x >> 1, y >> 1, 733 + salt) < 0.24);
           if (isEmberSpark) {
-            toneMap[i] = 3; // Glowing crimson ember spark inside charred crevice / fracture seam
-          } else if (ao > 0.35 || microRelief < 0.38) {
-            toneMap[i] = 0; // Deep carbonized charcoal hollow
-          } else if (microRelief < 0.56) {
-            toneMap[i] = 1; // Dark smoldering ash
+            toneMap[i] = 3; // Glowing crimson-orange ember coal inside charred crevice / fracture vein
+          } else if (ao > 0.32 || microRelief < 0.42) {
+            toneMap[i] = 0; // Deep blackened carbonized charcoal hollow
+          } else if (microRelief < 0.60) {
+            toneMap[i] = 1; // Dark smoldering soot
           } else {
-            toneMap[i] = 2; // Cooled grey-brown cinder ash ridge
+            toneMap[i] = 2; // Warm charred cinder ridge
           }
         }
         continue;
@@ -711,14 +778,96 @@ export function bakeGroundOrPathLayer(
 
       // -----------------------------------------------------------------------
       // Phenomenon 1 (Default): Continuous Cryosphere Blanket (WinterSnow - Fearing 2000 SIGGRAPH)
+      // Real snowfall progression (uniform sky-fall + micro-topography + material thermal inertia):
+      // - Avoids artificial Perlin "cow-spot" blobs by keeping macro drift subtle (±0.085) so snow
+      //   falls uniformly across the entire open sky instead of isolated 40px islands!
+      // - Grass (low thermal mass, upright fibrous blades) dusts uniformly across micro-tuft clumps
+      //   first (2-5px crisp clumps), then merges into a continuous blanket with grass tips poking through.
+      // - Stone pavers / mortar joints (high thermal mass) trap fine snow in crevices & along object
+      //   edges first while flat exposed stone centers clear longer!
       // -----------------------------------------------------------------------
-      const microPenalty = (1.0 - microRelief) * (0.14 + 0.42 * microReliefWeight);
-      const shelterPenalty = sh * 0.46;
-      const pathPenalty = path > 0.08 ? path * roadClearance : 0;
-      const waveMod = (driftWave - 0.5) * 0.22;
+      const microClump = smoothValueNoise2D(x / (5.2 * sceneScale), y / (4.8 * sceneScale), 131 + salt);
+      const fineGrain = smoothValueNoise2D(
+        (x * 0.8 + y * 0.6) / (2.6 * sceneScale),
+        (-x * 0.6 + y * 0.8) / (2.6 * sceneScale),
+        157 + salt,
+      );
+      // Stone/paved areas keep high microRelief fidelity so mortar crevices fill before flat paver centers;
+      // open turf blends fine pixel-clump topography with local grass relief so dusting spreads evenly!
+      const isPavedOrRoad = path > 0.08;
+      // Elevated walkway / bridge (`LayerRole.Path` with no underlying Ground — identical over water vs dry empty gully!):
+      // preserve crisp dark structural ink outlines & plank gaps, pile thick bright snow pillows on rails/edges,
+      // and keep trodden center planks sculpted with 3D snow-drift volume instead of flat recoloring!
+      const isElevatedPath = layer.role === LayerRole.Path && coupling.groundMask[i] === 0;
+      const isStructuralPathOutline =
+        isElevatedPath &&
+        luminanceRange >= 0.12 &&
+        (layer.thinOutline[i] === 1 || (luminance[i] < 0.22 && paintedLightSignal[i] < -0.04));
+      if (isStructuralPathOutline) {
+        continue;
+      }
+      let elevatedTopDist = 99;
+      let elevatedBotDist = 99;
+      if (isElevatedPath) {
+        for (let dy = 1; dy <= 7; dy++) {
+          if (y - dy < 0 || !foreground[(y - dy) * width + x]) {
+            elevatedTopDist = dy - 1;
+            break;
+          }
+        }
+        for (let dy = 1; dy <= 5; dy++) {
+          if (y + dy >= height || !foreground[(y + dy) * width + x]) {
+            elevatedBotDist = dy - 1;
+            break;
+          }
+        }
+      }
+      const edgeWave = (microClump - 0.5) * 3.8 + (driftWave - 0.5) * 2.4;
+      const topEdgeWeight = isElevatedPath
+        ? Math.max(0, Math.min(1, 1.0 - Math.max(0, elevatedTopDist - 1.2 - edgeWave * 0.45) / 5.5))
+        : 0;
+      const botEdgeWeight = isElevatedPath
+        ? Math.max(0, Math.min(1, 1.0 - Math.max(0, elevatedBotDist - 0.6 - edgeWave * 0.35) / 3.4))
+        : 0;
+      const elevatedEdgeWeight = Math.max(topEdgeWeight, botEdgeWeight * 0.68);
+      const isDeepPathSeam =
+        layer.role === LayerRole.Path &&
+        (layer.thinOutline[i] === 1 || (paintedLightSignal[i] < -0.048 && normL < 0.28));
+      const mortarCreviceBonus =
+        isPavedOrRoad && !isDeepPathSeam && microRelief < 0.45 ? (0.45 - microRelief) * 0.32 : 0;
+      const edgeTrapBonus = Math.min(0.08, ao * 0.14) + elevatedEdgeWeight * 0.16;
+      const tuftField = isPavedOrRoad
+        ? 0.55 * (1.0 - microRelief) + 0.30 * (1.0 - microClump) + 0.15 * (1.0 - fineGrain)
+        : 0.30 * (1.0 - microRelief) + 0.48 * (1.0 - microClump) + 0.22 * (1.0 - fineGrain);
+      const microPenalty = tuftField * (0.34 + 0.44 * microReliefWeight);
+      const shelterPenalty = sh * 0.56;
+      // Gentle wind-elongated drift modulation (±0.095 max — guides natural snowdrifts without creating cow-spot blobs!)
+      const alongW = x * wx - y * wy;
+      const acrossW = x * wy + y * wx;
+      const windDrift = smoothValueNoise2D(alongW / (44 * sceneScale), acrossW / (26 * sceneScale), 91 + salt);
+      const cohesiveDrift = 0.55 * driftWave + 0.45 * windDrift;
+      const waveMod = (0.5 - cohesiveDrift) * 0.19;
 
-      const arrivalTau = 0.12 + microPenalty + shelterPenalty + pathPenalty + cliffPenalty + waveMod;
-      const clampedTau = Math.max(0.03, Math.min(0.98, arrivalTau));
+      // On elevated bridges/walkways, snow drifts organically from posts/edges across the planks with
+      // smooth continuous gradients (never a flat horizontal step cutoff or straight stripe across planks!)
+      // and keeps visibly filling plank centers all the way from 45% to 94%!
+      const centerPlankPenalty =
+        0.30 + path * roadClearance * 0.52 + (1.0 - microClump) * 0.18 + (isDeepPathSeam ? 0.16 : 0);
+      const effectivePathPenalty = isElevatedPath
+        ? 0.06 * elevatedEdgeWeight + centerPlankPenalty * (1.0 - elevatedEdgeWeight * 0.78)
+        : isPavedOrRoad
+          ? path * roadClearance - mortarCreviceBonus + (isDeepPathSeam ? 0.13 : 0)
+          : 0;
+
+      const arrivalTau =
+        0.10 +
+        microPenalty +
+        shelterPenalty +
+        effectivePathPenalty +
+        cliffPenalty +
+        waveMod -
+        edgeTrapBonus;
+      const clampedTau = Math.max(0.04, Math.min(0.96, arrivalTau));
       const rank = Math.max(1, Math.min(254, Math.round(clampedTau * 254)));
       continuousRank[i] = rank;
 
@@ -728,13 +877,40 @@ export function bakeGroundOrPathLayer(
       const effectiveSnowRelief =
         microRelief + 0.24 * (driftWave - 0.5) - (Math.abs(paintedLightSignal[i]) < 0.004 ? 0.07 : 0);
       if (isVerticalCliffFace[i]) {
-        if (cliffTopDist[i] <= 3 && microRelief >= 0.44) {
+        if (
+          (cliffTopDist[i] <= cliffTopBand && microRelief >= 0.44) ||
+          paintedLightSignal[i] >= 0.045 ||
+          microRelief >= 0.68
+        ) {
           toneMap[i] = 4;
-        } else if (microRelief >= 0.54 || cliffBotDist[i] <= 2) {
+        } else if (microRelief >= 0.50 || cliffBotDist[i] <= cliffBotBand) {
+          toneMap[i] = 3;
+        } else if (layer.thinOutline[i] === 1 || microRelief < 0.36) {
+          toneMap[i] = 1;
+        } else {
+          toneMap[i] = 2;
+        }
+      } else if (isElevatedPath) {
+        // Organic 3D volumetric snow-pillow shading on elevated walkways/bridges (zero constant-Y step/stripe!):
+        // sunlit rounded top crests (`Tone 4`), continuous snowdrift slopes (`Tone 3`), and cool shadow
+        // ONLY on the physical bottom overhang face (`elevatedBotDist <= 1`), deep plank seams, or drift hollows.
+        const isBottomOverhangFace = elevatedBotDist <= 1 && paintedLightSignal[i] < 0.015;
+        const pillowRelief =
+          effectiveSnowRelief +
+          topEdgeWeight * 0.20 +
+          (microClump - 0.5) * 0.18 -
+          botEdgeWeight * 0.14;
+        if (isBottomOverhangFace || isDeepPathSeam) {
+          toneMap[i] = 2;
+        } else if (pillowRelief >= 0.48) {
+          toneMap[i] = 4;
+        } else if (pillowRelief >= 0.30) {
           toneMap[i] = 3;
         } else {
           toneMap[i] = 2;
         }
+      } else if (isDeepPathSeam) {
+        toneMap[i] = 2;
       } else if (effectiveSnowRelief >= 0.47) {
         toneMap[i] = 4;
       } else if (effectiveSnowRelief >= 0.28) {
