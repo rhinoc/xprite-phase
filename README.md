@@ -7,6 +7,8 @@ English | [简体中文](https://github.com/rhinoc/xprite-phase/blob/main/README
 
 2.5D layered intrinsic geometry, discrete phase-field weathering, palette-preserving relighting, and surface-colliding particles for 2D pixel art. Runs in browsers and Node, with an optional WebGL2 renderer and Godot 4 shaders. Built on [@xprite/lighter](https://github.com/rhinoc/xprite-lighter) for the [Xprite](https://xprite.cc) pixel editor.
 
+> **Live demo & write-up:** [Procedural Weather for Pixel Art](https://outtascope.com/writing/pixel-art-phase/) | [Open Xprite Editor](https://xprite.cc) | [All Xprite projects](#xprite-ecosystem)
+
 | Winter Snow | Night Rain | Ember Dissolve |
 | :---: | :---: | :---: |
 | ![Winter Snow progression](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/fortress-snow.gif) | ![Night Rain progression](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/fortress-rain.gif) | ![Ember Dissolve progression](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/fortress-ember.gif) |
@@ -188,6 +190,17 @@ All 8 presets run on the same shared 2.5D geometry base and unified RGBA8 `phase
 - `pnpm run build && pnpm run demo`: serves the interactive browser demo at `http://localhost:8735/demo/` with a procedural 6-layer scene and drag-and-drop PNG/WebP upload.
 - `pnpm run bench`: benchmarks 2.5D initialization, interactive rebake, and CPU frame evaluation on a 6-layer `352×256` scene (`540,672` pixels). Typical results on Apple Silicon (Node 24): `init25D ≈ 270 ms`, `interactiveBake ≈ 85–100 ms`, `evaluateFrame ≈ 14 ms`.
 - `pnpm test`: runs the 67-case unit and counterfactual test suite (scale invariance, palette conservation, cross-layer occlusion, calm wind invariance, and bounded surface deposition).
+
+<!-- xprite-ecosystem:start -->
+## Xprite Ecosystem
+
+| Project | Description | Links |
+| :--- | :--- | :--- |
+| [Xprite](https://github.com/rhinoc/xprite) | Browser-based pixel art & animation editor | [Open Editor](https://xprite.cc) |
+| [@xprite/pixelate](https://github.com/rhinoc/xprite-pixelate) | Recover pixel grids from AI/upscaled art and pixelate images | [npm](https://www.npmjs.com/package/@xprite/pixelate), [Demo & Write-up](https://outtascope.com/writing/pixel-art-restoration/) ([Pixelation](https://outtascope.com/writing/image-to-pixel-art/)) |
+| [@xprite/lighter](https://github.com/rhinoc/xprite-lighter) | Generate normal maps, light masks, and relighted renders for pixel art | [npm](https://www.npmjs.com/package/@xprite/lighter), [Demo & Write-up](https://outtascope.com/writing/pixel-art-lighting/) |
+| **@xprite/phase** *(this repo)* | 2.5D layered geometry, phase-field weathering, and particles for pixel art | [npm](https://www.npmjs.com/package/@xprite/phase), [Demo & Write-up](https://outtascope.com/writing/pixel-art-phase/) |
+<!-- xprite-ecosystem:end -->
 
 ## License
 

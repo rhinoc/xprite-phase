@@ -7,6 +7,8 @@
 
 面向 2D 像素画的 2.5D 多层内禀几何重建、离散相场风化演算、调色板守恒重光照与表面碰撞粒子引擎。支持浏览器与 Node 运行，内置 WebGL2 渲染器与 Godot 4 着色器，基于 [@xprite/lighter](https://github.com/rhinoc/xprite-lighter) 构建，服务于 [Xprite](https://xprite.cc) 像素编辑器。
 
+> **在线演示与原理文章：** [给像素场景做程序化天气与环境演化](https://outtascope.com/zh/writing/pixel-art-phase/) | [打开 Xprite 编辑器](https://xprite.cc) | [全部 Xprite 项目](#xprite-生态)
+
 | 冬日积雪 | 夜雨湿润 | 余烬消融 |
 | :---: | :---: | :---: |
 | ![冬日积雪演进](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/fortress-snow.gif) | ![夜雨湿润演进](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/fortress-rain.gif) | ![余烬消融演进](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/fortress-ember.gif) |
@@ -126,6 +128,17 @@ renderer.render({ stage: 3.12, frontProgress: 0.78, time: 4.5, particles: true }
 - `pnpm run build && pnpm run demo`：在 `http://localhost:8735/demo/` 启动浏览器交互演示，内置程序化生成的 6 图层 2.5D 像素场景，并支持拖入自定义 PNG/WebP 图片实时测试。
 - `pnpm run bench`：测试 `352×256` 6 图层场景（`540,672` 像素）的几何重建、交互重烘焙与 CPU 帧求值耗时（Apple Silicon / Node 24 实测约 `init25D ≈ 270 ms`、`interactiveBake ≈ 85–100 ms`、`evaluateFrame ≈ 14 ms`）。
 - `pnpm test`：运行全部 67 项单元测试与反事实测试（跨尺度泛化、调色板守恒、跨图层遮挡、无风角度不变性等）。
+
+<!-- xprite-ecosystem:start -->
+## Xprite 生态
+
+| 项目 | 简介 | 链接 |
+| :--- | :--- | :--- |
+| [Xprite](https://github.com/rhinoc/xprite) | 浏览器里的像素画与动画编辑器 | [打开编辑器](https://xprite.cc) |
+| [@xprite/pixelate](https://github.com/rhinoc/xprite-pixelate) | 还原 AI/放大像素画的真实网格，以及图片像素化 | [npm](https://www.npmjs.com/package/@xprite/pixelate)、[演示与原理](https://outtascope.com/zh/writing/pixel-art-restoration/)（[图片像素化](https://outtascope.com/zh/writing/image-to-pixel-art/)） |
+| [@xprite/lighter](https://github.com/rhinoc/xprite-lighter) | 为像素画生成法线贴图、光照遮罩与重光照效果 | [npm](https://www.npmjs.com/package/@xprite/lighter)、[演示与原理](https://outtascope.com/zh/writing/pixel-art-lighting/) |
+| **@xprite/phase**（当前仓库） | 面向 2D 像素画的 2.5D 几何、相场风化与粒子引擎 | [npm](https://www.npmjs.com/package/@xprite/phase)、[演示与原理](https://outtascope.com/zh/writing/pixel-art-phase/) |
+<!-- xprite-ecosystem:end -->
 
 ## 许可证
 
