@@ -67,16 +67,6 @@
     color: var(--primary-foreground, #ffffff);
     border-color: var(--primary, #3b82f6);
   }
-  .btn.accent-active {
-    background: var(--accent, #8b5cf6);
-    color: var(--accent-foreground, #ffffff);
-    border-color: var(--accent, #8b5cf6);
-  }
-  .btn.warn-active {
-    background: var(--warning, #d97706);
-    color: var(--warning-foreground, #ffffff);
-    border-color: var(--warning, #d97706);
-  }
   .canvas-box {
     width: 100%;
     background: var(--code-background, #0d1017);
@@ -93,7 +83,6 @@
     height: auto;
     image-rendering: pixelated;
     image-rendering: crisp-edges;
-    cursor: crosshair;
     border-radius: 4px;
     display: block;
   }
@@ -122,7 +111,7 @@
     border: 1px solid rgba(255, 255, 255, 0.25);
     display: inline-block;
   }
-  .grid-4 {
+  .stage-controls {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
     gap: 10px;
@@ -200,13 +189,6 @@
           <button class="btn" data-scene="scene6">🖼️ [Tier 3 单层拍平] 无透明全图伪分层</button>
         </div>
       </div>
-      <div>
-        <div class="sec-label">架构对比</div>
-        <div class="pill-group" id="modeGroup">
-          <button class="btn accent-active" data-mode="layered">✦ 分层 2.5D 耦合 (Ours)</button>
-          <button class="btn" data-mode="flat1d">⚠️ 单图 1D 扫描 (Baseline)</button>
-        </div>
-      </div>
     </div>
 
     <div class="sec-label">2. 九大节气、环境与 RPG 状态模板 (纯 PhasePresetConfig 数据驱动，点击切换并可在下方自由调参)</div>
@@ -233,9 +215,6 @@
         <button class="btn" data-view="shelter">🛡️ O(N) 跨层风影 & 岸线 EDT</button>
         <button class="btn" data-view="curvature">📐 曲率 κ & 碰撞台面 Ledge</button>
       </div>
-      <div class="pill-group">
-        <button class="btn" id="btnAutoTorch">🔥 提灯热源巡航</button>
-      </div>
     </div>
 
     <div class="canvas-box">
@@ -246,7 +225,7 @@
       </div>
     </div>
 
-    <div class="grid-4" style="margin-top: 10px;">
+    <div class="stage-controls" style="margin-top: 10px;">
       <div class="ctrl">
         <div class="ctrl-head"><span>连续相变累积 (Accumulation)</span><strong id="lblStage">75%</strong></div>
         <input type="range" id="rngStage" min="0" max="100" step="1" value="75" />
@@ -258,10 +237,6 @@
       <div class="ctrl">
         <div class="ctrl-head"><span>3D 风向角 (Wind θ)</span><strong id="lblWind">135°</strong></div>
         <input type="range" id="rngWind" min="0" max="359" step="5" value="135" />
-      </div>
-      <div class="ctrl">
-        <div class="ctrl-head"><span>提灯消融半径 (Melt)</span><strong id="lblMelt">26 px</strong></div>
-        <input type="range" id="rngMelt" min="0" max="55" step="1" value="26" />
       </div>
     </div>
   </div>
@@ -3205,14 +3180,14 @@ var XpritePhase = (() => {
     LAYER_PALETTE_CACHE.set(layers, list);
     return list;
   }
-  function createOklabPaletteLut(layers, shift, amount, torchColor) {
+  function createOklabPaletteLut(layers, shift, amount, glowColor) {
     const baseMap = /* @__PURE__ */ new Map();
     const litBands = [
       /* @__PURE__ */ new Map(),
       /* @__PURE__ */ new Map(),
       /* @__PURE__ */ new Map()
     ];
-    const [tL, ta, tb] = rgbToOklab(torchColor[0], torchColor[1], torchColor[2]);
+    const [tL, ta, tb] = rgbToOklab(glowColor[0], glowColor[1], glowColor[2]);
     const bandGains = [0.16, 0.36, 0.62];
     const uniqueColors = extractUniqueSceneColors(layers);
     for (let i = 0; i < uniqueColors.length; i++) {
@@ -3320,7 +3295,7 @@ var XpritePhase = (() => {
       rimColor: [242, 250, 255, 255],
       overhangColor: [190, 222, 245, 255],
       baseOklabShift: [-0.02, 0.66, -1.95, 0.55],
-      torchColor: [255, 176, 84, 255],
+      glowColor: [255, 176, 84, 255],
       particleKind: "snow" /* Snow */,
       enableSandpileSlide: true,
       enableOverhangFilaments: true,
@@ -3359,7 +3334,7 @@ var XpritePhase = (() => {
       rimColor: [255, 210, 228, 255],
       overhangColor: [242, 168, 196, 255],
       baseOklabShift: [0.015, 1.08, 0.15, 0.12],
-      torchColor: [255, 225, 145, 255],
+      glowColor: [255, 225, 145, 255],
       particleKind: "sakura" /* Sakura */,
       enableSandpileSlide: false,
       enableOverhangFilaments: false,
@@ -3398,7 +3373,7 @@ var XpritePhase = (() => {
       rimColor: [250, 196, 98, 255],
       overhangColor: [198, 92, 38, 255],
       baseOklabShift: [-0.01, 1.08, 0.68, 0.62],
-      torchColor: [255, 196, 96, 255],
+      glowColor: [255, 196, 96, 255],
       particleKind: "autumn-leaf" /* AutumnLeaf */,
       enableSandpileSlide: false,
       enableOverhangFilaments: false,
@@ -3437,7 +3412,7 @@ var XpritePhase = (() => {
       rimColor: [238, 208, 158, 255],
       overhangColor: [176, 136, 88, 255],
       baseOklabShift: [0.03, 0.64, 1.12, 0.86],
-      torchColor: [255, 210, 120, 255],
+      glowColor: [255, 210, 120, 255],
       particleKind: "sand" /* Sand */,
       enableSandpileSlide: true,
       enableOverhangFilaments: false,
@@ -3476,7 +3451,7 @@ var XpritePhase = (() => {
       rimColor: [136, 196, 240, 255],
       overhangColor: [148, 214, 252, 255],
       baseOklabShift: [-0.09, 0.86, -1.85, 0.68],
-      torchColor: [255, 92, 218, 255],
+      glowColor: [255, 92, 218, 255],
       particleKind: "rain" /* Rain */,
       enableSandpileSlide: false,
       enableOverhangFilaments: true,
@@ -3514,7 +3489,7 @@ var XpritePhase = (() => {
       rimColor: [255, 224, 92, 255],
       overhangColor: [74, 68, 76, 255],
       baseOklabShift: [-0.06, 0.42, 0.78, 0.76],
-      torchColor: [255, 108, 24, 255],
+      glowColor: [255, 108, 24, 255],
       particleKind: "ember" /* Ember */,
       enableSandpileSlide: false,
       enableOverhangFilaments: false,
@@ -3554,7 +3529,7 @@ var XpritePhase = (() => {
       rimColor: [142, 194, 102, 255],
       overhangColor: [64, 124, 64, 255],
       baseOklabShift: [-0.04, 0.88, -0.42, 0.28],
-      torchColor: [188, 246, 124, 255],
+      glowColor: [188, 246, 124, 255],
       particleKind: "firefly" /* Firefly */,
       enableSandpileSlide: false,
       enableOverhangFilaments: true,
@@ -3593,7 +3568,7 @@ var XpritePhase = (() => {
       rimColor: [214, 222, 232, 255],
       overhangColor: [130, 124, 140, 255],
       baseOklabShift: [-0.04, 0.45, -1.5, 0.2],
-      torchColor: [255, 128, 46, 255],
+      glowColor: [255, 128, 46, 255],
       particleKind: "ember" /* Ember */,
       enableSandpileSlide: false,
       enableOverhangFilaments: false,
@@ -3632,7 +3607,7 @@ var XpritePhase = (() => {
       rimColor: [255, 242, 148, 255],
       overhangColor: [64, 42, 38, 255],
       baseOklabShift: [-0.05, 0.58, 0.65, 0.32],
-      torchColor: [255, 115, 36, 255],
+      glowColor: [255, 115, 36, 255],
       particleKind: "ember" /* Ember */,
       enableSandpileSlide: false,
       enableOverhangFilaments: false,
@@ -5612,12 +5587,12 @@ var XpritePhase = (() => {
   var RAD_PER_DEGREE7 = Math.PI / 180;
   function createParticlePool(width, height, layerCount = 6, count = DEFAULT_PARTICLE_COUNT, salt = 81) {
     const pool = new Array(count);
-    const maxZ = Math.max(1, layerCount - 1);
+    const maxZ = Math.max(0, layerCount - 1);
     for (let i = 0; i < count; i++) {
       const r = (j) => hashU(i, j, salt);
       const speed = 20 + r(2) * 28;
       const crossTime = (height + 4) / speed;
-      const zSlot = Math.max(1, Math.min(maxZ, 2 + i % Math.max(1, maxZ - 1)));
+      const zSlot = Math.min(maxZ, 2 + i % Math.max(1, maxZ - 1));
       pool[i] = {
         id: i,
         x0: r(0) * width,
@@ -5652,7 +5627,7 @@ var XpritePhase = (() => {
           y: fy2,
           zLayer: p.zLayer,
           size: 1,
-          color: [224, 255, 142, 255],
+          color: preset.glowColor,
           isLightSource: true,
           intensity: pulse
         });
@@ -5703,7 +5678,7 @@ var XpritePhase = (() => {
             y: ey,
             zLayer: p.zLayer,
             size: 1,
-            color: i % 2 === 0 ? [255, 162, 52, 255] : [255, 96, 32, 255],
+            color: i % 2 === 0 ? preset.overlayRamp[4] : preset.glowColor,
             isLightSource: false,
             intensity: 0
           });
@@ -5819,7 +5794,7 @@ var XpritePhase = (() => {
         layers,
         preset.baseOklabShift,
         coolAmount,
-        preset.torchColor
+        preset.glowColor
       );
       const gradedLayers = layers.map((layer) => {
         const arr = new Int32Array(count);
@@ -5862,7 +5837,6 @@ var XpritePhase = (() => {
     const time = options.time ?? 0;
     const preservePalette = options.preservePalette ?? true;
     const enableParticles = options.particles ?? true;
-    const thermalSources = options.thermalSources ?? [];
     const outData = new Uint8ClampedArray(count * 4);
     const compNx = new Float32Array(count);
     const compNy = new Float32Array(count);
@@ -5884,41 +5858,13 @@ var XpritePhase = (() => {
       options.loopDuration
     ) : [];
     const packRgb = (c) => c[0] << 16 | c[1] << 8 | c[2];
-    const meltStagesAt = new Uint8Array(count);
-    const meltFreezeAt = new Float32Array(count);
-    for (const src of thermalSources) {
-      const mRad = src.meltRadius ?? 0;
-      if (mRad <= 0) continue;
-      const ext = Math.ceil(mRad + 2);
-      const x0 = Math.max(0, Math.floor(src.x - ext));
-      const x1 = Math.min(width - 1, Math.ceil(src.x + ext));
-      const y0 = Math.max(0, Math.floor(src.y - ext));
-      const y1 = Math.min(height - 1, Math.ceil(src.y + ext));
-      for (let y = y0; y <= y1; y++) {
-        const row = y * width;
-        const dy = y - src.y;
-        for (let x = x0; x <= x1; x++) {
-          const dx = x - src.x;
-          const dist = Math.sqrt(dx * dx + dy * dy) + (hashU(x, y, 123) - 0.5) * 3.2;
-          if (dist < mRad) {
-            const idx = row + x;
-            const ratio = 1 - dist / mRad;
-            const ms = Math.ceil(ratio * 4);
-            if (ms > meltStagesAt[idx]) meltStagesAt[idx] = ms;
-            const mf = ratio * 0.8;
-            if (mf > meltFreezeAt[idx]) meltFreezeAt[idx] = mf;
-          }
-        }
-      }
-    }
     const ops = preset.operators ?? {};
     const groundMode = ops.groundMode ?? "cryo-blanket" /* CryoBlanket */;
     const propMode = ops.propMode ?? "top-blanket" /* TopBlanket */;
     const waterMode = ops.waterMode ?? "stefan-freeze" /* StefanFreeze */;
     function writeExtrudePixel(layer, bake, idx) {
-      const effectiveStage = Math.max(0, stage - meltStagesAt[idx]);
       const extKind = bake.extrudeKind[idx];
-      if (!scene.layeredCoupling || extKind === 0 /* None */ || bake.extrudeStage[idx] > effectiveStage) {
+      if (!scene.layeredCoupling || extKind === 0 /* None */ || bake.extrudeStage[idx] > stage) {
         return;
       }
       let col;
@@ -5951,15 +5897,11 @@ var XpritePhase = (() => {
       compNz[idx] = 0.75;
     }
     function writeForegroundPixel(layer, gradedBase, bake, idx) {
-      const meltRatio = meltFreezeAt[idx];
-      const effectiveStage = Math.max(0, stage - meltStagesAt[idx]);
-      const effectiveAccum = Math.max(0, accumProgress - meltRatio * 1.15);
-      const effectiveFront = Math.max(0, frontProgress - meltRatio);
       const st = bake.stageMap[idx];
       const rankNorm = bake.continuousRank[idx] / 254;
       const isGroundOrPath = layer.role === "ground" /* Ground */ || layer.role === "path" /* Path */;
-      if (preset.erodeOnFinalStage && !isGroundOrPath && layer.role !== "water" /* Water */ && st > 0 && bake.continuousRank[idx] < UINT8_MAX && effectiveAccum > 0.05) {
-        const delta = effectiveAccum - rankNorm;
+      if (preset.erodeOnFinalStage && !isGroundOrPath && layer.role !== "water" /* Water */ && st > 0 && bake.continuousRank[idx] < UINT8_MAX && accumProgress > 0.05) {
+        const delta = accumProgress - rankNorm;
         const silDist = layer.silhouetteDistance[idx];
         const maxErodeDist = Math.min(5.5, 1.2 + Math.max(0, delta - 0.08) * 14);
         if (delta > 0.085 && silDist <= maxErodeDist) {
@@ -5989,7 +5931,7 @@ var XpritePhase = (() => {
       if (layer.role === "water" /* Water */ && !isSynchronizedWavefront) {
         const maxD = Math.max(1, coupling.maxShoreDistance);
         const frontScale = waterMode === "drought-recession" /* DroughtRecession */ ? Math.min(18, maxD * 0.42) : waterMode === "shoreline-mat" /* ShorelineMat */ ? Math.min(11, maxD * 0.36) : waterMode === "magma-crust" /* MagmaCrust */ ? maxD * 1.48 + 4 : maxD + 2.5;
-        const front = effectiveFront * frontScale;
+        const front = frontProgress * frontScale;
         const d = bake.continuousRank[idx] / 240 * maxD;
         if (waterMode === "rain-ripples" /* RainRipples */) {
           const x = idx % width;
@@ -6004,12 +5946,12 @@ var XpritePhase = (() => {
             Math.round(curB * 0.3 + baseWater[2] * 0.7),
             255
           ];
-          if (effectiveFront > 0.05 && coupling.shoreDistance[idx] >= 2) {
+          if (frontProgress > 0.05 && coupling.shoreDistance[idx] >= 2) {
             const cellSize = 18;
             const gx = x / cellSize | 0;
             const gy = y / cellSize | 0;
             const seed = hashU(gx, gy, 503);
-            if (seed <= 0.32 + 0.45 * effectiveFront) {
+            if (seed <= 0.32 + 0.45 * frontProgress) {
               const rx = gx * cellSize + 5 + Math.floor(hashU(gx, gy, 509) * (cellSize - 10));
               const ry = gy * cellSize + 4 + Math.floor(hashU(gx, gy, 521) * (cellSize - 8));
               const dx = x - rx;
@@ -6037,7 +5979,7 @@ var XpritePhase = (() => {
             }
           }
           packed = packRgb(col);
-        } else if (st > 0 && effectiveFront > 1e-3 && d < front) {
+        } else if (st > 0 && frontProgress > 1e-3 && d < front) {
           const curR = packed >>> 16 & UINT8_MAX;
           const curG = packed >>> 8 & UINT8_MAX;
           const curB = packed & UINT8_MAX;
@@ -6046,11 +5988,11 @@ var XpritePhase = (() => {
           const upCol = preset.waterRamp[Math.min(4, toneIdx + 1)];
           const hasContinuousFrontRim = waterMode !== "floating-litter" /* FloatingLitter */;
           const rimWidth = waterMode === "drought-recession" /* DroughtRecession */ || waterMode === "shoreline-mat" /* ShorelineMat */ ? 0.95 : 1.15;
-          const isFrontRim = hasContinuousFrontRim && Math.abs(d - front) < rimWidth && d > 0.9 && effectiveFront < 0.97;
+          const isFrontRim = hasContinuousFrontRim && Math.abs(d - front) < rimWidth && d > 0.9 && frontProgress < 0.97;
           if (isFrontRim) {
             col = preset.rimColor;
           } else if (waterMode === "magma-crust" /* MagmaCrust */) {
-            const isCrack = bake.crackMap[idx] > 0 && (effectiveFront - 0.18) / 0.82 >= bake.crackMap[idx] / 250;
+            const isCrack = bake.crackMap[idx] > 0 && (frontProgress - 0.18) / 0.82 >= bake.crackMap[idx] / 250;
             if (isCrack) {
               col = bake.crackMap[idx] < 92 ? preset.waterRamp[4] : preset.waterRamp[1];
             } else {
@@ -6063,7 +6005,7 @@ var XpritePhase = (() => {
               ];
             }
           } else if (waterMode === "drought-recession" /* DroughtRecession */) {
-            if (bake.crackMap[idx] > 0 && (effectiveFront - 0.35) / 0.65 >= bake.crackMap[idx] / 250) {
+            if (bake.crackMap[idx] > 0 && (frontProgress - 0.35) / 0.65 >= bake.crackMap[idx] / 250) {
               col = preset.waterRamp[0];
             } else {
               col = [
@@ -6074,10 +6016,10 @@ var XpritePhase = (() => {
               ];
             }
           } else if (hasContinuousFrontRim) {
-            if (waterMode === "stefan-freeze" /* StefanFreeze */ && bake.crackMap[idx] > 0 && (effectiveFront - 0.65) / 0.35 >= bake.crackMap[idx] / 250) {
+            if (waterMode === "stefan-freeze" /* StefanFreeze */ && bake.crackMap[idx] > 0 && (frontProgress - 0.65) / 0.35 >= bake.crackMap[idx] / 250) {
               col = preset.waterRamp[1];
             }
-            if (st > 0 && st <= Math.max(0, effectiveStage - 1)) {
+            if (st > 0 && st <= Math.max(0, stage - 1)) {
               col = upCol;
             }
             col = [
@@ -6088,7 +6030,7 @@ var XpritePhase = (() => {
             ];
           }
           const frontMargin = front - d;
-          if (hasContinuousFrontRim && frontMargin < 2.2 && effectiveFront < 0.96) {
+          if (hasContinuousFrontRim && frontMargin < 2.2 && frontProgress < 0.96) {
             const blendT = Math.max(0.25, Math.min(1, (frontMargin + 0.4) / 2.6));
             col = [
               Math.round(curR * (1 - blendT) + col[0] * blendT),
@@ -6099,24 +6041,24 @@ var XpritePhase = (() => {
           }
           packed = packRgb(col);
         }
-      } else if (st > 0 && bake.continuousRank[idx] < UINT8_MAX && effectiveAccum > 1e-3) {
+      } else if (st > 0 && bake.continuousRank[idx] < UINT8_MAX && accumProgress > 1e-3) {
         const isPyrolysisMode = groundMode === "pyrolysis-wavefront" /* PyrolysisWavefront */ || propMode === "upward-pyrolysis" /* UpwardPyrolysis */;
         const isPetrifyMode = groundMode === "geodesic-wavefront" /* GeodesicWavefront */ || propMode === "upward-petrify" /* UpwardPetrify */;
         const isCryoMode = groundMode === "cryo-blanket" /* CryoBlanket */;
         const isWetFilmMode = groundMode === "porous-wet-film" /* PorousWetFilm */ || propMode === "fresnel-wet-sheen" /* FresnelWetSheen */;
         const isMossMode = groundMode === "bryophyte-carpet" /* BryophyteCarpet */ || propMode === "epiphytic-moss" /* EpiphyticMoss */;
         const frostBandWidth = isPyrolysisMode ? 0.075 : isGroundOrPath ? 0.14 : 0.1;
-        const delta = effectiveAccum - rankNorm;
+        const delta = accumProgress - rankNorm;
         if (delta >= 0) {
           const rimThreshold = isPetrifyMode ? 0.018 : isPyrolysisMode ? isGroundOrPath ? 0.015 : 0.022 : 0;
-          const isAdvancingRim = rimThreshold > 0 && delta < rimThreshold && effectiveAccum < 0.96;
+          const isAdvancingRim = rimThreshold > 0 && delta < rimThreshold && accumProgress < 0.96;
           let toneIdx = bake.toneMap[idx];
           if (isCryoMode && isGroundOrPath && delta < 0.11 && toneIdx === 4) {
             toneIdx = 3;
           }
           if (isCryoMode && scene.layeredCoupling && isGroundOrPath) {
             const ao = coupling.contactAo[idx] + coupling.shelter[idx] * 0.35;
-            const minAllowedTone = effectiveAccum <= 0.55 ? 2 : 1;
+            const minAllowedTone = accumProgress <= 0.55 ? 2 : 1;
             if (ao > 0.36) {
               toneIdx = Math.max(minAllowedTone, toneIdx - 2);
             } else if (ao > 0.16) {
@@ -6378,40 +6320,8 @@ var XpritePhase = (() => {
       }
     }
     const fireflyLights = particles.filter((p) => p.isLightSource);
-    if (thermalSources.length > 0 || fireflyLights.length > 0) {
+    if (fireflyLights.length > 0) {
       const lightSignalAt = new Float32Array(count);
-      for (const src of thermalSources) {
-        const lRad = src.lightRadius ?? 56;
-        if (lRad <= 0) continue;
-        const maxR = Math.ceil(lRad * 1.2);
-        const maxRSq = maxR * maxR;
-        const attenDenom = (lRad * 0.6) ** 2;
-        const lz = src.z ?? 24;
-        const lzSq = lz * lz;
-        const intensity = src.intensity ?? 1;
-        const x0 = Math.max(0, Math.floor(src.x - maxR));
-        const x1 = Math.min(width - 1, Math.ceil(src.x + maxR));
-        const y0 = Math.max(0, Math.floor(src.y - maxR));
-        const y1 = Math.min(height - 1, Math.ceil(src.y + maxR));
-        for (let y = y0; y <= y1; y++) {
-          const row = y * width;
-          const ly = y - src.y;
-          for (let x = x0; x <= x1; x++) {
-            const lx = src.x - x;
-            const distSq = lx * lx + ly * ly;
-            if (distSq >= maxRSq) continue;
-            const i = row + x;
-            if (compPackedRgb[i] < 0) continue;
-            const len = Math.sqrt(distSq + lzSq);
-            const ndotl = Math.max(
-              0,
-              (compNx[i] * lx + compNy[i] * ly + compNz[i] * lz) / len
-            );
-            const sig = ndotl / (1 + distSq / attenDenom) * intensity;
-            if (sig > lightSignalAt[i]) lightSignalAt[i] = sig;
-          }
-        }
-      }
       for (const fl of fireflyLights) {
         const lRad = 4;
         const maxRSq = lRad * lRad;
@@ -6471,7 +6381,6 @@ const {
 
 const state = {
   sceneKey: "scene2",
-  layeredCoupling: true,
   presetId: "winter-snow",
   customPreset: JSON.parse(JSON.stringify(PHASE_PRESETS["winter-snow"])),
   surface: {
@@ -6487,11 +6396,6 @@ const state = {
   stage: 3,
   frontProgress: 0.78,
   windAngle: 135,
-  meltRadius: 26,
-  autoTorch: false,
-  pointerInside: false,
-  torchX: 176,
-  torchY: 128,
   showJson: false,
 };
 
@@ -6580,7 +6484,6 @@ function rebake() {
     preset: state.customPreset,
     surface: state.surface,
     windAngle: state.windAngle,
-    layeredCoupling: state.layeredCoupling,
     morphology: true,
     adaptiveRamp: state.adaptiveRamp,
   });
@@ -6646,11 +6549,6 @@ function renderLoop(nowMs) {
   const h = activeBake.height;
   const N = w * h;
 
-  if (state.autoTorch) {
-    state.torchX = Math.round(w * 0.5 + Math.cos(t * 0.85) * (w * 0.32));
-    state.torchY = Math.round(h * 0.52 + Math.sin(t * 1.15) * (h * 0.28));
-  }
-
   if (state.viewMode !== "final") {
     const imgData = offCtx.createImageData(w, h);
     const out = imgData.data;
@@ -6703,43 +6601,16 @@ function renderLoop(nowMs) {
     offCtx.putImageData(imgData, 0, 0);
   } else {
     const t0 = performance.now();
-    const torchActive = state.autoTorch || state.pointerInside;
     const frame = evaluateSceneFrame(activeBake, {
       stage: state.stage,
       frontProgress: state.frontProgress,
       time: t,
       preservePalette: true,
       particles: true,
-      thermalSources: torchActive
-        ? [
-            {
-              x: state.torchX,
-              y: state.torchY,
-              z: 24,
-              meltRadius: state.meltRadius,
-              lightRadius: 56,
-            },
-          ]
-        : [],
     });
     lastEvalMs = performance.now() - t0;
 
-    const d = frame.data;
-    if (torchActive) {
-      // Draw tiny pixel reticle at torch position
-      const tCol = activeBake.preset.torchColor;
-      for (const [dx, dy] of [[0,0],[1,0],[-1,0],[0,1],[0,-1]]) {
-        const tx = state.torchX + dx, ty = state.torchY + dy;
-        if (tx >= 0 && tx < w && ty >= 0 && ty < h) {
-          const ti = (ty * w + tx) * 4;
-          d[ti] = 255;
-          d[ti + 1] = (dx === 0 && dy === 0) ? 255 : tCol[1];
-          d[ti + 2] = (dx === 0 && dy === 0) ? 220 : tCol[2];
-          d[ti + 3] = 255;
-        }
-      }
-    }
-    offCtx.putImageData(new ImageData(d, w, h), 0, 0);
+    offCtx.putImageData(new ImageData(frame.data, w, h), 0, 0);
   }
 
   ctx.imageSmoothingEnabled = false;
@@ -6757,14 +6628,9 @@ function bindPills(groupId, attr, cb) {
   const btns = g.querySelectorAll("button");
   btns.forEach(btn => {
     btn.onclick = () => {
-      btns.forEach(b => b.classList.remove("active", "accent-active", "warn-active"));
-      const val = btn.getAttribute(attr);
-      if (attr === "data-mode") {
-        btn.classList.add(val === "layered" ? "accent-active" : "warn-active");
-      } else {
-        btn.classList.add("active");
-      }
-      cb(val);
+      btns.forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      cb(btn.getAttribute(attr));
     };
   });
 }
@@ -6772,11 +6638,6 @@ function bindPills(groupId, attr, cb) {
 bindPills("sceneGroup", "data-scene", (val) => {
   state.sceneKey = val;
   ensureSceneBaker(val);
-});
-
-bindPills("modeGroup", "data-mode", (val) => {
-  state.layeredCoupling = (val === "layered");
-  rebake();
 });
 
 bindPills("presetGroup", "data-preset", (val) => {
@@ -6809,11 +6670,6 @@ document.getElementById("rngWind").oninput = (e) => {
   document.getElementById("lblWind").textContent = `${state.windAngle}°`;
   rebake();
 };
-document.getElementById("rngMelt").oninput = (e) => {
-  state.meltRadius = parseInt(e.target.value, 10);
-  document.getElementById("lblMelt").textContent = `${state.meltRadius} px`;
-};
-
 function bindAffinitySlider(rngId, lblId, key) {
   document.getElementById(rngId).oninput = (e) => {
     const v = parseInt(e.target.value, 10) / 100.0;
@@ -6917,32 +6773,11 @@ document.getElementById("btnAdaptive").onclick = (e) => {
   e.currentTarget.classList.toggle("active", state.adaptiveRamp);
   rebake();
 };
-document.getElementById("btnAutoTorch").onclick = (e) => {
-  state.autoTorch = !state.autoTorch;
-  e.currentTarget.classList.toggle("active", state.autoTorch);
-};
 document.getElementById("btnToggleJson").onclick = () => {
   state.showJson = !state.showJson;
   document.getElementById("jsonBox").style.display = state.showJson ? "block" : "none";
   updateSwatchesAndJson();
 };
-
-function handlePointer(e) {
-  if (!activeBake) return;
-  const rect = canvas.getBoundingClientRect();
-  const nx = (e.clientX - rect.left) / Math.max(1, rect.width);
-  const ny = (e.clientY - rect.top) / Math.max(1, rect.height);
-  state.torchX = Math.max(0, Math.min(activeBake.width - 1, Math.round(nx * activeBake.width)));
-  state.torchY = Math.max(0, Math.min(activeBake.height - 1, Math.round(ny * activeBake.height)));
-  state.pointerInside = true;
-  state.autoTorch = false;
-  document.getElementById("btnAutoTorch").classList.remove("active");
-}
-canvas.addEventListener("pointermove", handlePointer);
-canvas.addEventListener("pointerdown", handlePointer);
-canvas.addEventListener("pointerleave", () => {
-  state.pointerInside = false;
-});
 
 syncControlsFromPreset(state.customPreset);
 ensureSceneBaker("scene2").then(() => {

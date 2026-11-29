@@ -15,7 +15,7 @@ export interface SceneLayerInput {
   readonly paintedLightAngle?: number;
   /** Optional per-layer painted-light influence in [0, 100] passed to `@xprite/lighter`. */
   readonly paintedLightInfluence?: number;
-  /** Optional caller-declared per-pixel participation mask (`1` = active material, `0` = excluded/inert). */
+  /** Optional caller-declared per-pixel participation mask (`0` excludes, `1` infers, `2` invites object deposition where precipitation reaches it). */
   readonly phaseMask?: Uint8Array;
   readonly pixels: PixelBuffer;
 }
@@ -28,8 +28,6 @@ export interface ClusterRegion {
   readonly maxX: number;
   readonly minY: number;
   readonly maxY: number;
-  readonly centroidX: number;
-  readonly centroidY: number;
   readonly spanY: number;
 }
 
@@ -49,7 +47,6 @@ export interface LayerGBuffer25D {
   readonly foregroundArea: number;
   readonly luminance: Float32Array;
   readonly minLuminance: number;
-  readonly maxLuminance: number;
   readonly luminanceRange: number;
   /** Cached per-pixel Oklab `(L, a, b)` for foreground pixels (computed once in `reconstructLayerGBuffer25D`). */
   readonly pixL: Float32Array;

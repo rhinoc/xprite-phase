@@ -67,7 +67,6 @@ const frame = evaluateSceneFrame(baked, {
   stage: 3,
   frontProgress: 0.78,
   time: 3.2,
-  thermalSources: [{ x: 160, y: 120, meltRadius: 26, lightRadius: 56 }],
 });
 const evalMs = performance.now() - t1;
 

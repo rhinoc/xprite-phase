@@ -1,8 +1,5 @@
-import { hashU, positiveMod } from "./hash.js";
-
 /**
- * O(N) Meijster / Felzenszwalb-Huttenlocher Exact Euclidean Distance Transform (EDT)
- * and bounded anisotropic seed cluster distance field.
+ * O(N) Meijster / Felzenszwalb-Huttenlocher Exact Euclidean Distance Transform (EDT).
  */
 
 const EDT_INF = 1e15;
@@ -122,52 +119,5 @@ export function exactEuclideanDistanceTransform(
     }
   }
 
-  return out;
-}
-
-/**
- * Compute normalized anisotropic distance to the nearest seed in units of each seed's own radius.
- * Every seed gets its own deterministic radius in [rMin, rMax] and 3/4-perspective stretch (sx, sy).
- * Supports toroidal periodic boundary wrapping for seamless tilemaps.
- */
-export function anisotropicSeedDistanceField(
-  seeds: readonly [number, number][],
-  width: number,
-  height: number,
-  rMin: number,
-  rMax: number,
-  salt: number,
-  reach: number,
-  toroidal = false,
-): Float32Array {
-  const out = new Float32Array(width * height).fill(DEFAULT_SEED_DISTANCE);
-  for (let i = 0; i < seeds.length; i++) {
-    const sx0 = seeds[i][0];
-    const sy0 = seeds[i][1];
-    const r = rMin + (rMax - rMin) * hashU(i, 0, salt);
-    const sx = 0.55 + 0.45 * hashU(i, 1, salt);
-    const sy = 0.85 + 0.40 * hashU(i, 2, salt);
-    const extent = Math.ceil((reach * r) / Math.min(sx, sy)) + 1;
-
-    const yStart = toroidal ? sy0 - extent : Math.max(0, sy0 - extent);
-    const yEnd = toroidal ? sy0 + extent : Math.min(height - 1, sy0 + extent);
-    const xStart = toroidal ? sx0 - extent : Math.max(0, sx0 - extent);
-    const xEnd = toroidal ? sx0 + extent : Math.min(width - 1, sx0 + extent);
-
-    for (let y = yStart; y <= yEnd; y++) {
-      const yy = toroidal ? positiveMod(y, height) : y;
-      const dy = (y - sy0) * sy;
-      const rowOffset = yy * width;
-      for (let x = xStart; x <= xEnd; x++) {
-        const xx = toroidal ? positiveMod(x, width) : x;
-        const dx = (x - sx0) * sx;
-        const dist = Math.sqrt(dx * dx + dy * dy) / r;
-        const idx = rowOffset + xx;
-        if (dist < out[idx]) {
-          out[idx] = dist;
-        }
-      }
-    }
-  }
   return out;
 }

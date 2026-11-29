@@ -16,7 +16,7 @@ import {
   type PixelBuffer,
   type SceneLayerInput,
   type ScenePhaseBake,
-} from "../base/types.js";
+} from "../base/types/index.js";
 import {
   computeCrossLayerCoupling,
   DEFAULT_WIND_SCATTER,
@@ -27,24 +27,21 @@ import { normalizeSceneLayerInputs } from "../intrinsic/pseudo-layering.js";
 import { synthesizeAdaptiveRamp } from "../palette/oklab.js";
 import { resolvePhasePreset } from "../presets/index.js";
 import {
-  analyzeGroundSurfaceIntrinsic,
-  bakeGroundOrPathLayer,
-  type GroundSurfaceIntrinsic,
-} from "./bake-ground.js";
-import {
   analyzePropCanopySurfaceIntrinsic,
-  bakePropOrCanopyLayer,
+  bakeObjectLayer,
   type PropCanopySurfaceIntrinsic,
-} from "./bake-prop-canopy.js";
-import { bakeWaterLayer } from "./bake-water.js";
+} from "./object/index.js";
 import {
   computeExteriorMorphology,
   perturbArtificialStraightCuts,
-} from "./morphology.js";
+} from "./shared/morphology.js";
+import { computeBranchingFilaments } from "./shared/sub-patterns.js";
 import {
-  computeAnisotropicGlare,
-  computeBranchingFilaments,
-} from "./sub-patterns.js";
+  analyzeGroundSurfaceIntrinsic,
+  bakeGroundOrPathLayer,
+  bakeWaterLayer,
+  type GroundSurfaceIntrinsic,
+} from "./terrain/index.js";
 
 const RAD_PER_DEGREE = Math.PI / 180;
 
@@ -73,7 +70,6 @@ interface CachedCouplingState {
   readonly key: string;
   readonly coupling: CrossLayerCoupling;
   readonly groundIntrinsics: (GroundSurfaceIntrinsic | null)[];
-  readonly waterGlare: (Uint8Array | null)[];
   readonly waterCracks: (Uint8Array | null)[];
 }
 
@@ -161,6 +157,10 @@ function buildGeometryState(
 export function createScenePhaseBaker(
   inputs: PixelBuffer | readonly SceneLayerInput[],
 ): ScenePhaseBaker {
+  // A flat Auto image can be a sheet of independent sprites. Its islands have
+  // no shared depth ordering until the caller requests a scene projection.
+  const singleImage = !Array.isArray(inputs) || (inputs.length === 1 &&
+    (inputs[0].role === undefined || inputs[0].role === LayerRole.Auto));
   const normalizedInputs = normalizeSceneLayerInputs(inputs);
   const initialGeomKey = geometryKeyFor(undefined, undefined);
   let cachedGeom: CachedGeometryState = buildGeometryState(
@@ -265,16 +265,6 @@ export function createScenePhaseBaker(
             ? analyzeGroundSurfaceIntrinsic(layer, coupling)
             : null,
         );
-        const waterGlare = layers.map((layer) =>
-          layer.role === LayerRole.Water && layer.foregroundArea > 0
-            ? computeAnisotropicGlare(
-                layer.foreground,
-                coupling.shoreDistance,
-                width,
-                height,
-              )
-            : null,
-        );
         const waterCracks = layers.map((layer) =>
           layer.role === LayerRole.Water && layer.foregroundArea > 0
             ? computeBranchingFilaments(
@@ -291,7 +281,6 @@ export function createScenePhaseBaker(
           key: couplingKey,
           coupling,
           groundIntrinsics,
-          waterGlare,
           waterCracks,
         };
       }
@@ -309,7 +298,7 @@ export function createScenePhaseBaker(
         };
       }
 
-      const { coupling, groundIntrinsics, waterGlare, waterCracks } = cachedCoupling;
+      const { coupling, groundIntrinsics, waterCracks } = cachedCoupling;
       const { jitter, jitter5, macroDrift, medDrift } = cachedJitter;
       const rad = effectiveWindAngle * RAD_PER_DEGREE;
       const wx = Math.cos(rad);
@@ -319,7 +308,6 @@ export function createScenePhaseBaker(
         const stageMap = new Uint8Array(count);
         const continuousRank = new Uint8Array(count);
         const toneMap = new Uint8Array(count);
-        let glareMap: Uint8Array = new Uint8Array(count);
         let crackMap: Uint8Array = new Uint8Array(count);
         let extrudeKind: Uint8Array = new Uint8Array(count);
         let extrudeStage: Uint8Array = new Uint8Array(count);
@@ -337,7 +325,6 @@ export function createScenePhaseBaker(
             stageMap,
             continuousRank,
             toneMap,
-            glareMap,
             crackMap,
             extrudeKind,
             extrudeStage,
@@ -349,7 +336,6 @@ export function createScenePhaseBaker(
               stageMap,
               continuousRank,
               toneMap,
-              glareMap,
               crackMap,
               extrudeKind,
               extrudeStage,
@@ -379,7 +365,6 @@ export function createScenePhaseBaker(
           );
           const gMode = preset.operators?.groundMode ?? GroundPhaseMode.CryoBlanket;
           if (
-            layeredCoupling &&
             morphology &&
             gMode !== GroundPhaseMode.GeodesicWavefront &&
             gMode !== GroundPhaseMode.PyrolysisWavefront
@@ -398,7 +383,6 @@ export function createScenePhaseBaker(
           // receive the same 3D upward snow-cap outline lift and downward overhang icicles as `Prop` structures!
           if (
             layer.role === LayerRole.Path &&
-            layeredCoupling &&
             morphology &&
             (gMode === GroundPhaseMode.CryoBlanket || gMode === GroundPhaseMode.BryophyteCarpet)
           ) {
@@ -433,18 +417,14 @@ export function createScenePhaseBaker(
             }
           }
         } else if (layer.role === LayerRole.Water) {
-          glareMap = waterGlare[lIdx] ?? glareMap;
           crackMap = waterCracks[lIdx] ?? crackMap;
           if (layer.phaseMask) {
-            const maskedGlare = new Uint8Array(glareMap);
             const maskedCrack = new Uint8Array(crackMap);
             for (let i = 0; i < count; i++) {
               if (!layer.phaseMask[i]) {
-                maskedGlare[i] = 0;
                 maskedCrack[i] = 0;
               }
             }
-            glareMap = maskedGlare;
             crackMap = maskedCrack;
           }
           bakeWaterLayer(
@@ -460,9 +440,10 @@ export function createScenePhaseBaker(
             windStrength,
           );
         } else {
-          bakePropOrCanopyLayer(
+          bakeObjectLayer(
             layer,
             propCanopyIntrinsics[lIdx]!,
+            singleImage && projection === SceneProjection.Auto,
             coupling,
             coupling.layerIncidentOcclusion[lIdx],
             preset,
@@ -472,7 +453,6 @@ export function createScenePhaseBaker(
             wx,
             wy,
             jitter,
-            layeredCoupling,
             morphology,
             stageMap,
             continuousRank,
@@ -483,9 +463,9 @@ export function createScenePhaseBaker(
           const ops = preset.operators ?? {};
           const propMode = ops.propMode ?? PropPhaseMode.TopBlanket;
           if (
-            layeredCoupling &&
             morphology &&
             propMode !== PropPhaseMode.TopBlanket &&
+            propMode !== PropPhaseMode.AeolianDrift &&
             propMode !== PropPhaseMode.UpwardPetrify &&
             propMode !== PropPhaseMode.UpwardPyrolysis
           ) {
@@ -503,7 +483,6 @@ export function createScenePhaseBaker(
             propMode === PropPhaseMode.TopBlanket ||
             propMode === PropPhaseMode.EpiphyticMoss;
           const allowExteriorExtrude =
-            layeredCoupling &&
             morphology &&
             (enableOutlineLift ||
               preset.enableOverhangFilaments ||
@@ -536,7 +515,6 @@ export function createScenePhaseBaker(
           stageMap,
           continuousRank,
           toneMap,
-          glareMap,
           crackMap,
           extrudeKind,
           extrudeStage,
@@ -551,7 +529,6 @@ export function createScenePhaseBaker(
           stageMap,
           continuousRank,
           toneMap,
-          glareMap,
           crackMap,
           extrudeKind,
           extrudeStage,
@@ -596,7 +573,6 @@ function packPhaseMapTexture(
   stageMap: Uint8Array,
   continuousRank: Uint8Array,
   toneMap: Uint8Array,
-  glareMap: Uint8Array,
   crackMap: Uint8Array,
   extrudeKind: Uint8Array,
   extrudeStage: Uint8Array,
@@ -615,7 +591,6 @@ function packPhaseMapTexture(
     const effectiveRank = st > 0 ? continuousRank[i] : extrudeRank[i];
     const effectiveTone = st > 0 ? toneMap[i] : extrudeTone[i];
     let flags = effectiveStage & PhaseMapFlag.StageMask;
-    if (glareMap[i]) flags |= PhaseMapFlag.GlareStreak;
     if (ext === ExtrudeKind.LiftedOutline) flags |= PhaseMapFlag.LiftedOutline;
     else if (ext === ExtrudeKind.ExtrudedCap || ext === ExtrudeKind.SurfaceTuft) {
       flags |= PhaseMapFlag.ExtrudedCap;

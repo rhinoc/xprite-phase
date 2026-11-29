@@ -26,6 +26,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./webgl": {
+      "types": "./dist/gpu/index.d.ts",
+      "default": "./dist/gpu/index.js"
     }
   },
   "files": [

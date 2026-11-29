@@ -1,5 +1,5 @@
 import { clamp, UINT8_MAX } from "@xprite/lighter";
-import type { Rgba } from "./types.js";
+import type { Rgba } from "./types/index.js";
 
 export type Oklab = readonly [number, number, number];
 

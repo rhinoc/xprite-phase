@@ -3,5 +3,7 @@ export * from "./intrinsic/index.js";
 export * from "./coupling/index.js";
 export * from "./phase/index.js";
 export * from "./palette/index.js";
+export * from "./evaluate/index.js";
+export * from "./gpu/index.js";
 export * from "./dynamics/index.js";
 export * from "./presets/index.js";

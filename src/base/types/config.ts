@@ -83,8 +83,8 @@ export interface PhasePresetConfig {
   readonly overhangColor: Rgba;
   /** Oklab base palette adaptation: [deltaL, chromaScale, hueTargetRad, hueBlend]. */
   readonly baseOklabShift: readonly [number, number, number, number];
-  /** Default dynamic torch point light color. */
-  readonly torchColor: Rgba;
+  /** Color for firefly and ember particles and the tint of firefly point lighting. */
+  readonly glowColor: Rgba;
   readonly particleKind: ParticleKind;
   readonly enableSandpileSlide: boolean;
   readonly enableOverhangFilaments: boolean;
@@ -115,7 +115,8 @@ export interface PhaseBakeOptions {
   readonly paintedLightAngle?: number;
   /** Optional painted-light influence in [0, 100] passed to `@xprite/lighter`. Default 60. */
   readonly paintedLightInfluence?: number;
-  /** Scene projection convention for cross-layer incident visibility (`Auto` | `SideView` | `TopDown`). Default `Auto`. */
+  /** Projection for incident visibility. In a single Auto image, Auto treats disconnected sprites
+   * as independent receivers. SideView places them in a shared elevation for casting shadows. */
   readonly projection?: SceneProjection;
   /** Enable cross-layer 2.5D shelter, contact AO, and inner-shoreline SDF coupling. Default true. */
   readonly layeredCoupling?: boolean;

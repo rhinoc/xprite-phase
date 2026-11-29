@@ -9,15 +9,14 @@ import {
 
 export type WeatherPresetId =
   | PhasePresetId.WinterSnow
-  | PhasePresetId.SpringSakura
-  | PhasePresetId.AutumnGolden
-  | PhasePresetId.DesertSandstorm
-  | PhasePresetId.NeonRain;
+  | PhasePresetId.AutumnLeaves
+  | PhasePresetId.DesertSand
+  | PhasePresetId.NightRain;
 
 export const WEATHER_PRESETS: Readonly<Record<WeatherPresetId, PhasePresetConfig>> = {
   [PhasePresetId.WinterSnow]: {
     id: PhasePresetId.WinterSnow,
-    name: "Winter Snow & Frost",
+    name: "Winter Snow",
     operators: {
       groundMode: GroundPhaseMode.CryoBlanket,
       propMode: PropPhaseMode.TopBlanket,
@@ -48,54 +47,15 @@ export const WEATHER_PRESETS: Readonly<Record<WeatherPresetId, PhasePresetConfig
     rimColor: [242, 250, 255, 255],
     overhangColor: [190, 222, 245, 255],
     baseOklabShift: [-0.02, 0.66, -1.95, 0.55],
-    torchColor: [255, 176, 84, 255],
+    glowColor: [255, 176, 84, 255],
     particleKind: ParticleKind.Snow,
     enableSandpileSlide: true,
     enableOverhangFilaments: true,
     erodeOnFinalStage: false,
   },
-  [PhasePresetId.SpringSakura]: {
-    id: PhasePresetId.SpringSakura,
-    name: "Spring Sakura & Breeze",
-    operators: {
-      groundMode: GroundPhaseMode.FoliarLitter,
-      propMode: PropPhaseMode.FoliarSenescence,
-      waterMode: WaterPhaseMode.FloatingLitter,
-      multiToneLitter: false,
-    },
-    affinity: {
-      normalAlignment: 0.5,
-      curvature: 0.2,
-      cavity: -0.25,
-      boundaryDistance: 0.3,
-      exposure: 0.4,
-    },
-    overlayRamp: [
-      [142, 56, 94, 255],
-      [194, 92, 134, 255],
-      [232, 138, 174, 255],
-      [248, 186, 210, 255],
-      [255, 228, 240, 255],
-    ],
-    waterRamp: [
-      [48, 118, 158, 255],
-      [74, 142, 178, 255],
-      [212, 118, 156, 255],
-      [244, 168, 198, 255],
-      [255, 222, 236, 255],
-    ],
-    rimColor: [255, 210, 228, 255],
-    overhangColor: [242, 168, 196, 255],
-    baseOklabShift: [0.015, 1.08, 0.15, 0.12],
-    torchColor: [255, 225, 145, 255],
-    particleKind: ParticleKind.Sakura,
-    enableSandpileSlide: false,
-    enableOverhangFilaments: false,
-    erodeOnFinalStage: false,
-  },
-  [PhasePresetId.AutumnGolden]: {
-    id: PhasePresetId.AutumnGolden,
-    name: "Autumn Golden & Maple Leaves",
+  [PhasePresetId.AutumnLeaves]: {
+    id: PhasePresetId.AutumnLeaves,
+    name: "Autumn Leaves",
     operators: {
       groundMode: GroundPhaseMode.FoliarLitter,
       propMode: PropPhaseMode.FoliarSenescence,
@@ -126,15 +86,15 @@ export const WEATHER_PRESETS: Readonly<Record<WeatherPresetId, PhasePresetConfig
     rimColor: [250, 196, 98, 255],
     overhangColor: [198, 92, 38, 255],
     baseOklabShift: [-0.01, 1.08, 0.68, 0.62],
-    torchColor: [255, 196, 96, 255],
+    glowColor: [255, 196, 96, 255],
     particleKind: ParticleKind.AutumnLeaf,
     enableSandpileSlide: false,
     enableOverhangFilaments: false,
     erodeOnFinalStage: false,
   },
-  [PhasePresetId.DesertSandstorm]: {
-    id: PhasePresetId.DesertSandstorm,
-    name: "Desert Sandstorm & Drought",
+  [PhasePresetId.DesertSand]: {
+    id: PhasePresetId.DesertSand,
+    name: "Desert Sand",
     operators: {
       groundMode: GroundPhaseMode.AeolianSand,
       propMode: PropPhaseMode.AeolianDrift,
@@ -165,15 +125,15 @@ export const WEATHER_PRESETS: Readonly<Record<WeatherPresetId, PhasePresetConfig
     rimColor: [238, 208, 158, 255],
     overhangColor: [176, 136, 88, 255],
     baseOklabShift: [0.03, 0.64, 1.12, 0.86],
-    torchColor: [255, 210, 120, 255],
+    glowColor: [255, 210, 120, 255],
     particleKind: ParticleKind.Sand,
     enableSandpileSlide: true,
     enableOverhangFilaments: false,
     erodeOnFinalStage: false,
   },
-  [PhasePresetId.NeonRain]: {
-    id: PhasePresetId.NeonRain,
-    name: "Cyberpunk Neon Rain & Wet Specular",
+  [PhasePresetId.NightRain]: {
+    id: PhasePresetId.NightRain,
+    name: "Night Rain",
     operators: {
       groundMode: GroundPhaseMode.PorousWetFilm,
       propMode: PropPhaseMode.FresnelWetSheen,
@@ -204,7 +164,7 @@ export const WEATHER_PRESETS: Readonly<Record<WeatherPresetId, PhasePresetConfig
     rimColor: [136, 196, 240, 255],
     overhangColor: [148, 214, 252, 255],
     baseOklabShift: [-0.09, 0.86, -1.85, 0.68],
-    torchColor: [255, 92, 218, 255],
+    glowColor: [255, 198, 118, 255],
     particleKind: ParticleKind.Rain,
     enableSandpileSlide: false,
     enableOverhangFilaments: true,

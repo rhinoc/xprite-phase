@@ -3,7 +3,7 @@ import {
   ParticleKind,
   type Rgba,
   type ScenePhaseBake,
-} from "../base/types.js";
+} from "../base/types/index.js";
 import {
   DEFAULT_WIND_STRENGTH,
   resolveIncidentSnowSlope,
@@ -109,20 +109,13 @@ export function evaluateCollidingParticles(
   time: number,
   loopDuration = Infinity,
 ): EvaluatedParticle[] {
-  const { width, height, preset, windAngle, layers, layeredCoupling, coupling } = scene;
+  const { width, height, preset, windAngle, layers, coupling } = scene;
   const kind = preset.particleKind;
   if (kind === ParticleKind.None || time <= 0) return [];
 
   // Reuse precomputed Float64 SideView solid-occluder depth map from `coupling` (zero per-frame allocation,
   // exact for negative/fractional/sparse/large zIndex values!).
-  const maxOccluderZ =
-    layeredCoupling &&
-    (kind === ParticleKind.Snow ||
-      kind === ParticleKind.Rain ||
-      kind === ParticleKind.Sakura ||
-      kind === ParticleKind.AutumnLeaf)
-      ? coupling.sideViewMaxOccluderZ
-      : null;
+  const maxOccluderZ = coupling.sideViewMaxOccluderZ;
 
   const out: EvaluatedParticle[] = [];
   const effWindStrength = Math.max(
@@ -150,7 +143,7 @@ export function evaluateCollidingParticles(
         y: fy,
         zLayer: p.zLayer,
         size: 1,
-        color: preset.torchColor,
+        color: preset.glowColor,
         isLightSource: true,
         intensity: pulse,
       });
@@ -206,7 +199,7 @@ export function evaluateCollidingParticles(
           y: ey,
           zLayer: p.zLayer,
           size: 1,
-          color: i % 2 === 0 ? preset.overlayRamp[4] : preset.torchColor,
+          color: i % 2 === 0 ? preset.overlayRamp[4] : preset.glowColor,
           isLightSource: false,
           intensity: 0,
         });
@@ -238,27 +231,25 @@ export function evaluateCollidingParticles(
       let ix = rainXAt(activeFallT);
       let iy = curY;
       let hitLedge = false;
-      if (layeredCoupling) {
-        for (let cy = 0; cy <= maxCheckY; cy++) {
-          const hitT = (cy + 4.0) / rainSpeed;
-          const hx = rainXAt(hitT);
-          const pIdx = cy * width + hx;
-          if (maxOccluderZ && maxOccluderZ[pIdx] > p.zLayer) continue;
-          for (let li = layers.length - 1; li >= 0; li--) {
-            const layer = layers[li];
-            if (!layer.visible || layer.zIndex > p.zLayer) continue;
-            if (layer.collisionLedge[pIdx] && coupling.layerIncidentOcclusion[li][pIdx] < 0.5) {
-              hitLedge = true;
-              ix = hx;
-              iy = cy;
-              if (a > hitT + splashHold) {
-                iy = -1; // splash finished for this cycle
-              }
-              break;
+      for (let cy = 0; cy <= maxCheckY; cy++) {
+        const hitT = (cy + 4.0) / rainSpeed;
+        const hx = rainXAt(hitT);
+        const pIdx = cy * width + hx;
+        if (maxOccluderZ && maxOccluderZ[pIdx] > p.zLayer) continue;
+        for (let li = layers.length - 1; li >= 0; li--) {
+          const layer = layers[li];
+          if (!layer.visible || layer.zIndex > p.zLayer) continue;
+          if (layer.collisionLedge[pIdx] && coupling.layerIncidentOcclusion[li][pIdx] < 0.5) {
+            hitLedge = true;
+            ix = hx;
+            iy = cy;
+            if (a > hitT + splashHold) {
+              iy = -1; // splash finished for this cycle
             }
+            break;
           }
-          if (hitLedge) break;
         }
+        if (hitLedge) break;
       }
       if (iy < 0 || iy >= height) continue;
       if (maxOccluderZ && maxOccluderZ[iy * width + ix] > p.zLayer) continue;
@@ -277,7 +268,7 @@ export function evaluateCollidingParticles(
       continue;
     }
 
-    // Snow, Sakura, or AutumnLeaf — colors derived declaratively from `preset.overlayRamp`
+    // Snow or AutumnLeaf — colors derived declaratively from `preset.overlayRamp`
     if (time < p.startTime) continue;
     const fallDuration = (p.defaultLandY + 3.0) / p.speed;
     const period = fallDuration + REST_SECONDS;
@@ -304,27 +295,25 @@ export function evaluateCollidingParticles(
     let ix = snowXAt(activeFallT);
     let iy = curY;
     let hitLedge = false;
-    if (layeredCoupling) {
-      for (let cy = 0; cy <= maxCheckY; cy++) {
-        const hitT = (cy + 3.0) / p.speed;
-        const hx = snowXAt(hitT);
-        const pIdx = cy * width + hx;
-        if (maxOccluderZ && maxOccluderZ[pIdx] > p.zLayer) continue;
-        for (let li = layers.length - 1; li >= 0; li--) {
-          const layer = layers[li];
-          if (!layer.visible || layer.zIndex > p.zLayer) continue;
-          if (layer.collisionLedge[pIdx] && coupling.layerIncidentOcclusion[li][pIdx] < 0.5) {
-            hitLedge = true;
-            ix = hx;
-            iy = cy;
-            if (a > hitT + REST_SECONDS) {
-              iy = -1; // rest finished for this cycle
-            }
-            break;
+    for (let cy = 0; cy <= maxCheckY; cy++) {
+      const hitT = (cy + 3.0) / p.speed;
+      const hx = snowXAt(hitT);
+      const pIdx = cy * width + hx;
+      if (maxOccluderZ && maxOccluderZ[pIdx] > p.zLayer) continue;
+      for (let li = layers.length - 1; li >= 0; li--) {
+        const layer = layers[li];
+        if (!layer.visible || layer.zIndex > p.zLayer) continue;
+        if (layer.collisionLedge[pIdx] && coupling.layerIncidentOcclusion[li][pIdx] < 0.5) {
+          hitLedge = true;
+          ix = hx;
+          iy = cy;
+          if (a > hitT + REST_SECONDS) {
+            iy = -1; // rest finished for this cycle
           }
+          break;
         }
-        if (hitLedge) break;
       }
+      if (hitLedge) break;
     }
     if (iy < 0 || iy >= height) continue;
     if (maxOccluderZ && maxOccluderZ[iy * width + ix] > p.zLayer) continue;
@@ -332,26 +321,17 @@ export function evaluateCollidingParticles(
     const landed = a > fallDuration || hitLedge;
     if (landed && k % 3 === 2) continue;
 
-    const size: 1 | 2 =
-      landed
-        ? 1
-        : kind === ParticleKind.Sakura || kind === ParticleKind.AutumnLeaf
-          ? 2
-          : p.size;
+    const size: 1 | 2 = landed ? 1 : kind === ParticleKind.AutumnLeaf ? 2 : p.size;
     const color: Rgba =
-      kind === ParticleKind.Sakura
-        ? i % 2 === 0
+      kind === ParticleKind.AutumnLeaf
+        ? i % 3 === 0
           ? preset.overlayRamp[3]
-          : preset.overlayRamp[2]
-        : kind === ParticleKind.AutumnLeaf
-          ? i % 3 === 0
-            ? preset.overlayRamp[3]
-            : i % 3 === 1
-              ? preset.overlayRamp[2]
-              : preset.overlayRamp[1]
-          : i % 3 === 0
+          : i % 3 === 1
             ? preset.overlayRamp[2]
-            : preset.overlayRamp[4];
+            : preset.overlayRamp[1]
+        : i % 3 === 0
+          ? preset.overlayRamp[2]
+          : preset.overlayRamp[4];
 
     out.push({
       x: ix,

@@ -1,3 +1,10 @@
+/** Per-pixel participation in a phase. Catch supplies an upward contact on an object. */
+export enum PhaseMaskHint {
+  Exclude = 0,
+  Auto = 1,
+  Catch = 2,
+}
+
 export enum LayerRole {
   Backdrop = "backdrop",
   Ground = "ground",
@@ -23,13 +30,12 @@ export enum SceneProjection {
 
 export enum PhasePresetId {
   WinterSnow = "winter-snow",
-  SpringSakura = "spring-sakura",
-  AutumnGolden = "autumn-golden",
-  DesertSandstorm = "desert-sandstorm",
-  NeonRain = "neon-rain",
+  AutumnLeaves = "autumn-leaves",
+  DesertSand = "desert-sand",
+  NightRain = "night-rain",
   VolcanicAsh = "volcanic-ash",
-  CavityMoss = "cavity-moss",
-  GeodesicPetrify = "geodesic-petrify",
+  ForestMoss = "forest-moss",
+  StonePetrify = "stone-petrify",
   EmberDissolve = "ember-dissolve",
 }
 
@@ -44,7 +50,6 @@ export enum ExtrudeKind {
 export enum ParticleKind {
   None = "none",
   Snow = "snow",
-  Sakura = "sakura",
   AutumnLeaf = "autumn-leaf",
   Firefly = "firefly",
   Ember = "ember",
@@ -90,7 +95,7 @@ export enum PropPhaseMode {
   AeolianDrift = "aeolian-drift",
   /** Scene-coupled ground-contact trigger + upward geodesic petrification climb & mineral fracture veins. */
   UpwardPetrify = "upward-petrify",
-  /** Scene-coupled ground-contact trigger + upward thermal buoyancy pyrolysis climb & brick-cell ash erosion. */
+  /** Scene-coupled ground-contact trigger + upward buoyancy-driven pyrolysis & brick-cell ash erosion. */
   UpwardPyrolysis = "upward-pyrolysis",
 }
 
@@ -118,7 +123,6 @@ export enum WaterPhaseMode {
 export enum PhaseMapFlag {
   None = 0,
   StageMask = 0x07,
-  GlareStreak = 0x08,
   LiftedOutline = 0x10,
   ExtrudedCap = 0x20,
   OverhangFilament = 0x40,

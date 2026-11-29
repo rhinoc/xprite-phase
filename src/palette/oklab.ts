@@ -1,6 +1,6 @@
 import { clamp, UINT8_MAX } from "@xprite/lighter";
 import { oklabToRgb, rgbToOklab, type Oklab } from "../base/oklab-math.js";
-import type { LayerGBuffer25D, Rgba } from "../base/types.js";
+import type { LayerGBuffer25D, Rgba } from "../base/types/index.js";
 
 export { oklabToRgb, rgbToOklab, type Oklab };
 
@@ -70,7 +70,7 @@ export function createOklabPaletteLut(
   layers: readonly LayerGBuffer25D[],
   shift: readonly [number, number, number, number],
   amount: number,
-  torchColor: Rgba,
+  glowColor: Rgba,
 ): {
   gradeBase(r: number, g: number, b: number): number;
   gradeLit(packedRgb: number, band: 0 | 1 | 2 | 3): number;
@@ -81,7 +81,7 @@ export function createOklabPaletteLut(
     new Map<number, number>(),
     new Map<number, number>(),
   ];
-  const [tL, ta, tb] = rgbToOklab(torchColor[0], torchColor[1], torchColor[2]);
+  const [glowL, glowA, glowB] = rgbToOklab(glowColor[0], glowColor[1], glowColor[2]);
   const bandGains = [0.16, 0.36, 0.62] as const;
   const uniqueColors = extractUniqueSceneColors(layers);
 
@@ -99,9 +99,9 @@ export function createOklabPaletteLut(
     for (let band = 0; band < 3; band++) {
       const gain = bandGains[band];
       const litRgb = oklabToRgb(
-        clamp(sL + tL * gain * 0.28, 0, 1),
-        sa + ta * gain * 0.35,
-        sb + tb * gain * 0.35,
+        clamp(sL + glowL * gain * 0.28, 0, 1),
+        sa + glowA * gain * 0.35,
+        sb + glowB * gain * 0.35,
       );
       litBands[band].set(
         shiftedKey,
@@ -125,9 +125,9 @@ export function createOklabPaletteLut(
       const [sL, sa, sb] = rgbToOklab(r, g, b);
       const gain = bandGains[band - 1];
       const litRgb = oklabToRgb(
-        clamp(sL + tL * gain * 0.28, 0, 1),
-        sa + ta * gain * 0.35,
-        sb + tb * gain * 0.35,
+        clamp(sL + glowL * gain * 0.28, 0, 1),
+        sa + glowA * gain * 0.35,
+        sb + glowB * gain * 0.35,
       );
       return (litRgb[0] << 16) | (litRgb[1] << 8) | litRgb[2];
     },

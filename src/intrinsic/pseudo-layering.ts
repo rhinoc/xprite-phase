@@ -3,7 +3,7 @@ import {
   LightingMapRegionMode,
   segmentLightingMapSource,
 } from "@xprite/lighter";
-import { LayerRole, type PixelBuffer, type SceneLayerInput } from "../base/types.js";
+import { LayerRole, type PixelBuffer, type SceneLayerInput } from "../base/types/index.js";
 import { rgbToOklab } from "../base/oklab-math.js";
 
 /**

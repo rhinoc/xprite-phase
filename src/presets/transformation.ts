@@ -9,14 +9,14 @@ import {
 
 export type TransformationPresetId =
   | PhasePresetId.VolcanicAsh
-  | PhasePresetId.CavityMoss
-  | PhasePresetId.GeodesicPetrify
+  | PhasePresetId.ForestMoss
+  | PhasePresetId.StonePetrify
   | PhasePresetId.EmberDissolve;
 
 export const TRANSFORMATION_PRESETS: Readonly<Record<TransformationPresetId, PhasePresetConfig>> = {
   [PhasePresetId.VolcanicAsh]: {
     id: PhasePresetId.VolcanicAsh,
-    name: "Volcanic Ash & Magma Crust",
+    name: "Volcanic Ash",
     operators: {
       groundMode: GroundPhaseMode.TephraCaldera,
       propMode: PropPhaseMode.TopBlanket,
@@ -46,15 +46,15 @@ export const TRANSFORMATION_PRESETS: Readonly<Record<TransformationPresetId, Pha
     rimColor: [255, 224, 92, 255],
     overhangColor: [74, 68, 76, 255],
     baseOklabShift: [-0.06, 0.42, 0.78, 0.76],
-    torchColor: [255, 108, 24, 255],
+    glowColor: [255, 108, 24, 255],
     particleKind: ParticleKind.Ember,
     enableSandpileSlide: false,
     enableOverhangFilaments: false,
     erodeOnFinalStage: false,
   },
-  [PhasePresetId.CavityMoss]: {
-    id: PhasePresetId.CavityMoss,
-    name: "Cavity Moss & Fireflies",
+  [PhasePresetId.ForestMoss]: {
+    id: PhasePresetId.ForestMoss,
+    name: "Forest Moss",
     operators: {
       groundMode: GroundPhaseMode.BryophyteCarpet,
       propMode: PropPhaseMode.EpiphyticMoss,
@@ -86,15 +86,15 @@ export const TRANSFORMATION_PRESETS: Readonly<Record<TransformationPresetId, Pha
     rimColor: [96, 114, 78, 255],
     overhangColor: [48, 68, 46, 255],
     baseOklabShift: [-0.06, 0.72, -0.25, 0.34],
-    torchColor: [188, 246, 124, 255],
+    glowColor: [188, 246, 124, 255],
     particleKind: ParticleKind.Firefly,
     enableSandpileSlide: false,
     enableOverhangFilaments: true,
     erodeOnFinalStage: false,
   },
-  [PhasePresetId.GeodesicPetrify]: {
-    id: PhasePresetId.GeodesicPetrify,
-    name: "Geodesic Petrification",
+  [PhasePresetId.StonePetrify]: {
+    id: PhasePresetId.StonePetrify,
+    name: "Petrification",
     operators: {
       groundMode: GroundPhaseMode.GeodesicWavefront,
       propMode: PropPhaseMode.UpwardPetrify,
@@ -125,7 +125,7 @@ export const TRANSFORMATION_PRESETS: Readonly<Record<TransformationPresetId, Pha
     rimColor: [224, 222, 216, 255],
     overhangColor: [142, 142, 144, 255],
     baseOklabShift: [-0.02, 0.38, -0.35, 0.22],
-    torchColor: [255, 212, 112, 255],
+    glowColor: [255, 212, 112, 255],
     particleKind: ParticleKind.None,
     enableSandpileSlide: false,
     enableOverhangFilaments: false,
@@ -133,7 +133,7 @@ export const TRANSFORMATION_PRESETS: Readonly<Record<TransformationPresetId, Pha
   },
   [PhasePresetId.EmberDissolve]: {
     id: PhasePresetId.EmberDissolve,
-    name: "Ember Char & Dissolve",
+    name: "Ember Dissolve",
     operators: {
       groundMode: GroundPhaseMode.PyrolysisWavefront,
       propMode: PropPhaseMode.UpwardPyrolysis,
@@ -165,7 +165,7 @@ export const TRANSFORMATION_PRESETS: Readonly<Record<TransformationPresetId, Pha
     rimColor: [255, 242, 148, 255],
     overhangColor: [64, 42, 38, 255],
     baseOklabShift: [-0.05, 0.58, 0.65, 0.32],
-    torchColor: [255, 115, 36, 255],
+    glowColor: [255, 115, 36, 255],
     particleKind: ParticleKind.Ember,
     enableSandpileSlide: false,
     enableOverhangFilaments: false,

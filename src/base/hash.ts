@@ -55,37 +55,6 @@ export function hashGrid(
   return out;
 }
 
-/**
- * Sample up to `count` pixel coordinates without replacement, weighted by `weights[i]`.
- * Uses the Efraimidis-Spirakis exponential key log(u) / weight[i].
- */
-export function pickWeightedSeeds(
-  weights: Float32Array,
-  width: number,
-  count: number,
-  salt: number,
-): [number, number][] {
-  if (count <= 0) return [];
-  const keys: { key: number; index: number }[] = [];
-  for (let i = 0; i < weights.length; i++) {
-    const w = weights[i];
-    if (w > 0) {
-      const x = i % width;
-      const y = (i / width) | 0;
-      const u = hashU(x, y, salt);
-      keys.push({ key: Math.log(u) / w, index: i });
-    }
-  }
-  keys.sort((a, b) => (b.key !== a.key ? b.key - a.key : a.index - b.index));
-  const limit = Math.min(count, keys.length);
-  const out: [number, number][] = new Array(limit);
-  for (let k = 0; k < limit; k++) {
-    const idx = keys[k].index;
-    out[k] = [idx % width, (idx / width) | 0];
-  }
-  return out;
-}
-
 /** C^2-continuous quintic-interpolated 2D value noise in [0, 1] with zero grid-seam discontinuities. */
 export function smoothValueNoise2D(x: number, y: number, salt: number): number {
   const xi = Math.floor(x);

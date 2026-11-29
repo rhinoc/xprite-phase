@@ -31,16 +31,16 @@
         │
         ▼
 3. Universal Phase-Field Solver & Cellular Sandpile Morphology (src/phase/)
-   ├── Geometric Affinity: G(x,y) = w_N(N·ω) + w_κ·κ + w_C·C + w_D·f(D) + w_E·(1 - Shelter)
-   ├── Anisotropic Seed Nucleation + O(N) Separable Integral Image Jitter + Texture Hysteresis Holes
-   ├── Cellular Sandpile Repose Sliding + 1px Valley Bridging + Closed-Outline Extrusion + Overhang Icicles/Vines
-   └── Quantile Normalization → Compact RGBA8 PhaseMap (R=Rank, G=Tone, B=Flags|Stage, A=Cracks)
+   ├── Shared Operators (src/phase/shared/): Geometric Affinity, Wavefront, Glare/Cracks, Morphology
+   ├── 2D Terrain Pipeline (src/phase/terrain/): Ground/Path Intrinsic + GroundPhaseOperator Subclasses & Water Phase
+   └── 2.5D Object Pipeline (src/phase/object/{topology,surface,deposition,operators}/):
+       Cluster RAG, 2.5D Primitives, O(N) Incident Visibility & Polymorphic ObjectPhaseOperator Subclasses
         │
         ▼
-4. Oklab Palette-Preserving Evaluator & Stateless 2.5D Particles (src/palette/, src/dynamics/)
+4. Oklab Palette LUT, Frame Evaluator & Stateless 2.5D Particles (src/palette/, src/evaluate/, src/dynamics/)
    ├── Oklab Chromatic Adaptation & Quantized 2.5D Point-Light LUT (100% palette cardinality preserved)
-   ├── Interactive Thermal Light Sources (real-time 2.5D normal lighting + localized discrete melting)
-   └── Stateless Analytical 2.5D Particles (Snow, Sakura, Fireflies, Embers, Rain) colliding with 2.5D Ledges
+   ├── Modular Frame Compositor (src/evaluate/): Water/Surface Shaders, Erosion & Firefly Micro-Glow
+   └── Stateless Analytical 2.5D Particles (Snow, Autumn Leaves, Fireflies, Embers, Rain) colliding with 2.5D Ledges
 ```
 
 ---
@@ -72,15 +72,17 @@ const baked = bakeScenePhase(
   },
 );
 
-// 2. Evaluate any discrete stage, freeze front, timestamp, or thermal torch position
+// 2. Evaluate a stage, freeze front, and animation timestamp
 const frame = evaluateSceneFrame(baked, {
   stage: 3,
   frontProgress: 0.8,
   time: 4.5,
   preservePalette: true,
-  thermalSources: [{ x: 120, y: 85, meltRadius: 26, lightRadius: 56 }],
 });
 ```
+
+`layeredCoupling` controls shelter, contact AO, inner shorelines, and incident occlusion between layers.
+`morphology` controls per-layer effects such as outline lift and overhangs. Particles can land on per-layer ledges with either setting disabled.
 
 ## License
 
