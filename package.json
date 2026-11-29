@@ -54,7 +54,7 @@
     "demo": "python3 -m http.server 8735"
   },
   "dependencies": {
-    "@xprite/lighter": "file:../xprite-lighter"
+    "@xprite/lighter": "^0.1.2"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

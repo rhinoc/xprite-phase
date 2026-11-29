@@ -1,0 +1,2 @@
+minimumReleaseAgeExclude:
+  - '@xprite/lighter@0.1.2'
