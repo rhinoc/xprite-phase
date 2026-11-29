@@ -216,8 +216,12 @@ export function computeInteriorComponents(layer: LayerGBuffer25D): PropComponent
     compMap[i] = cid;
   }
 
-  // Assign thinOutline pixels to neighboring components
-  for (let pass = 0; pass < 2; pass++) {
+  // Assign all connected thinOutline pixels (including multi-pixel dark appendages like boots,
+  // legs, handles, or shadows) to their nearest interior component via multi-source BFS so
+  // thick dark limbs never detach into isolated floating components.
+  {
+    let qHead = 0;
+    let qTail = 0;
     const assignBuf = new Int32Array(compMap);
     for (let y = 0; y < height; y++) {
       const row = y * width;
@@ -244,10 +248,33 @@ export function computeInteriorComponents(layer: LayerGBuffer25D): PropComponent
             }
           }
         }
-        if (chosen >= 0) assignBuf[i] = chosen;
+        if (chosen >= 0) {
+          assignBuf[i] = chosen;
+          queue[qTail++] = i;
+        }
       }
     }
     compMap.set(assignBuf);
+    while (qHead < qTail) {
+      const cur = queue[qHead++];
+      const curCid = compMap[cur];
+      const cx = cur % width;
+      const cy = (cur / width) | 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = cy + dy;
+        if (ny < 0 || ny >= height) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = cx + dx;
+          if (nx < 0 || nx >= width) continue;
+          const ni = ny * width + nx;
+          if (foreground[ni] && compMap[ni] < 0) {
+            compMap[ni] = curCid;
+            queue[qTail++] = ni;
+          }
+        }
+      }
+    }
   }
 
   let nextCid = rootToCid.size;

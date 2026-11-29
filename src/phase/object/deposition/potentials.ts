@@ -121,17 +121,42 @@ export function computeDepositionPotentials(
       const isFoliageOverhang =
         cid >= 0 && foliageC >= 0.35 && !isNarrowSupportStem[i] && compMaxY[cid] - colBottomY > 3;
       let hasSameCompBelowGap = false;
+      let isLiftedArchUnderside = false;
       if (cid >= 0 && baseDist <= 4 && colBottomY + 1 < height) {
-        const probeMax = Math.min(height - 1, colBottomY + 14);
-        for (let py = colBottomY + 2; py <= probeMax; py++) {
-          const pi = py * width + x;
-          if (foreground[pi] && compMap[pi] === cid) {
-            hasSameCompBelowGap = true;
-            break;
+        if (foreground[(colBottomY + 1) * width + x]) {
+          hasSameCompBelowGap = true;
+        } else {
+          const probeMax = Math.min(height - 1, colBottomY + 14);
+          for (let py = colBottomY + 2; py <= probeMax; py++) {
+            const pi = py * width + x;
+            if (foreground[pi] && compMap[pi] === cid) {
+              hasSameCompBelowGap = true;
+              break;
+            }
+          }
+          // Detect lifted undersides suspended between two lower supports of the same component
+          // (e.g. archways, table undersides, or torsos between legs/feet): not touching ground.
+          if (!hasSameCompBelowGap && compMaxY[cid] - colBottomY >= 2) {
+            const archRow = (colBottomY + 1) * width;
+            let hasLeftSupport = false;
+            let hasRightSupport = false;
+            for (let dx = 1; dx <= 6; dx++) {
+              if (!hasLeftSupport && x - dx >= 0 && foreground[archRow + x - dx] && compMap[archRow + x - dx] === cid) {
+                hasLeftSupport = true;
+              }
+              if (!hasRightSupport && x + dx < width && foreground[archRow + x + dx] && compMap[archRow + x + dx] === cid) {
+                hasRightSupport = true;
+              }
+              if (hasLeftSupport && hasRightSupport) {
+                isLiftedArchUnderside = true;
+                break;
+              }
+            }
           }
         }
       }
-      const validWallBase = colSpanY >= 6 && !isFoliageOverhang && !hasSameCompBelowGap;
+      const validWallBase =
+        colSpanY >= 6 && !isFoliageOverhang && !hasSameCompBelowGap && !isLiftedArchUnderside;
       const cMeanL = cid >= 0 ? intrinsic.compMeanLum[cid] : 0;
       const cStdLBasal = cid >= 0 ? compStdLum[cid] : 0;
       const isHollowOpening =
