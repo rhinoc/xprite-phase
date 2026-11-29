@@ -3,9 +3,15 @@
 [![npm](https://img.shields.io/npm/v/@xprite/phase)](https://www.npmjs.com/package/@xprite/phase)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](https://github.com/rhinoc/xprite-phase/blob/main/README.zh-CN.md)
 
 2.5D layered intrinsic geometry, discrete phase-field weathering, palette-preserving relighting, and surface-colliding particles for 2D pixel art. Runs in browsers and Node, with an optional WebGL2 renderer and Godot 4 shaders. Built on [@xprite/lighter](https://github.com/rhinoc/xprite-lighter) for the [Xprite](https://xprite.cc) pixel editor.
+
+| Winter Snow | Night Rain | Ember Dissolve |
+| :---: | :---: | :---: |
+| ![Winter Snow progression](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/fortress-snow.gif) | ![Night Rain progression](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/fortress-rain.gif) | ![Ember Dissolve progression](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/fortress-ember.gif) |
+
+*Scene art: [Tiny Swords](https://pixelfrog-assets.itch.io/tiny-swords) by Pixel Frog (CC0).*
 
 - **Discrete pixel-art evolution**: crisp step-by-step accumulation (snow, autumn leaves, sand, rain, ash, moss, petrification, ember dissolve) without blurry alpha fades.
 - **Oklab palette conservation**: chromatic adaptation and 2.5D normal-lit tone quantization keep palette cardinality clean.
@@ -97,6 +103,14 @@ Prebuilt canvas shaders that consume the baked RGBA8 `phaseMapTexture` ship in [
 - [`phase_water.gdshader`](shaders/godot/phase_water.gdshader): shoreline SDF freeze/recession front, rim highlight, and branching fracture filaments.
 
 ## Presets
+
+All 8 presets run on the same shared 2.5D geometry base and unified RGBA8 `phaseMapTexture`:
+
+| Winter Snow | Autumn Leaves | Desert Sand | Night Rain |
+| :---: | :---: | :---: | :---: |
+| ![Winter Snow](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-winter-snow.png) | ![Autumn Leaves](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-autumn-leaves.png) | ![Desert Sand](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-desert-sand.png) | ![Night Rain](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-night-rain.png) |
+| **Volcanic Ash** | **Forest Moss** | **Stone Petrify** | **Ember Dissolve** |
+| ![Volcanic Ash](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-volcanic-ash.png) | ![Forest Moss](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-forest-moss.png) | ![Stone Petrify](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-stone-petrify.png) | ![Ember Dissolve](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-ember-dissolve.png) |
 
 | Preset | Category | Surface behavior |
 | --- | --- | --- |

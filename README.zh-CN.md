@@ -3,9 +3,15 @@
 [![npm](https://img.shields.io/npm/v/@xprite/phase)](https://www.npmjs.com/package/@xprite/phase)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[English](README.md) | 简体中文
+[English](https://github.com/rhinoc/xprite-phase/blob/main/README.md) | 简体中文
 
 面向 2D 像素画的 2.5D 多层内禀几何重建、离散相场风化演算、调色板守恒重光照与表面碰撞粒子引擎。支持浏览器与 Node 运行，内置 WebGL2 渲染器与 Godot 4 着色器，基于 [@xprite/lighter](https://github.com/rhinoc/xprite-lighter) 构建，服务于 [Xprite](https://xprite.cc) 像素编辑器。
+
+| 冬日积雪 | 夜雨湿润 | 余烬消融 |
+| :---: | :---: | :---: |
+| ![冬日积雪演进](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/fortress-snow.gif) | ![夜雨湿润演进](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/fortress-rain.gif) | ![余烬消融演进](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/fortress-ember.gif) |
+
+*示例场景素材：[Tiny Swords](https://pixelfrog-assets.itch.io/tiny-swords) by Pixel Frog（CC0）。*
 
 - **离散像素风演进**：支持积雪、落叶、风沙、夜雨、火山灰、苔藓、石化、余烬消融 8 种预设，杜绝半透明渐变模糊。
 - **Oklab 调色板守恒**：色度适应与 2.5D 法线分阶着色，保持像素画色板克制与干净。
@@ -95,6 +101,14 @@ renderer.render({ stage: 3.12, frontProgress: 0.78, time: 4.5, particles: true }
 - [`phase_water.gdshader`](shaders/godot/phase_water.gdshader)：岸线 SDF 结冰或退水前沿、前沿高光边与分叉冰裂纹。
 
 ## 内置预设
+
+以下 8 种预设共享同一套 2.5D 几何特征与统一的 RGBA8 `phaseMapTexture` 协议：
+
+| 冬日积雪 | 秋日落叶 | 沙漠风沙 | 夜雨湿润 |
+| :---: | :---: | :---: | :---: |
+| ![冬日积雪](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-winter-snow.png) | ![秋日落叶](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-autumn-leaves.png) | ![沙漠风沙](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-desert-sand.png) | ![夜雨湿润](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-night-rain.png) |
+| **火山灰烬** | **森林苔藓** | **岩石石化** | **余烬消融** |
+| ![火山灰烬](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-volcanic-ash.png) | ![森林苔藓](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-forest-moss.png) | ![岩石石化](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-stone-petrify.png) | ![余烬消融](https://raw.githubusercontent.com/rhinoc/xprite-phase/main/docs/images/preset-ember-dissolve.png) |
 
 | 预设 | 类型 | 表现特征 |
 | --- | --- | --- |
