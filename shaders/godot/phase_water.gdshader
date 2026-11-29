@@ -3,7 +3,7 @@ shader_type canvas_item;
 // phase_map channels:
 //   R = normalized shore distance rank (0..240)
 //   G = water/ice tone index (0..4)
-//   B = bit 3 (8): glare streak | bits 0..2: surface drift stage (1..3)
+//   B = bits 0..2: surface drift stage (1..3)
 //   A = 255 open water, 200..250 branching fracture filament progression
 
 uniform float front_progress = 0.0;   // 0 = open water, 1 = fully frozen/transformed
@@ -38,7 +38,6 @@ void fragment() {
 		)) {
 			col = rim_color;
 		} else {
-			if ((flags & 8) != 0) col = up;
 			if (alpha < 255 && (front_progress - 0.65) / 0.35 >= float(alpha - 200) / 50.0) {
 				col = water_ramp[1];
 			}
